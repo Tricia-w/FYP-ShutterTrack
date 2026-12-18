@@ -1362,6 +1362,12 @@ export default function Performance() {
   const [equipmentOptions, setEquipmentOptions] = useState([])
   const [skills, setSkills] = useState(defaultSkills)
   const [hasSkillRecord, setHasSkillRecord] = useState(false)
+  const [skillDescription, setSkillDescription] = useState('')
+  const [draftSkillDescription, setDraftSkillDescription] = useState('')
+  const [skillWritingNotes, setSkillWritingNotes] = useState('')
+  const [skillWritingTone, setSkillWritingTone] = useState('natural')
+  const [generatingSkillDescription, setGeneratingSkillDescription] = useState(false)
+  const [skillDescriptionError, setSkillDescriptionError] = useState('')
   const [skillHistory, setSkillHistory] = useState([])
   const [showSkillDevelopment, setShowSkillDevelopment] = useState(false)
   const [hasCoach, setHasCoach] = useState(false)
@@ -1371,6 +1377,11 @@ export default function Performance() {
   const [planCompletion, setPlanCompletion] = useState(0)
   const [editingPersonalPlan, setEditingPersonalPlan] = useState(true)
   const [savingPersonalPlan, setSavingPersonalPlan] = useState(false)
+  const [aiPlanNotes, setAiPlanNotes] = useState('')
+  const [aiPlanTone, setAiPlanTone] = useState('practical')
+  const [generatingPersonalPlan, setGeneratingPersonalPlan] = useState(false)
+  const [personalPlanAIError, setPersonalPlanAIError] = useState('')
+  const [showPersonalPlanAIModal, setShowPersonalPlanAIModal] = useState(false)
   const [coachProgress, setCoachProgress] = useState([])
   const [coachAssessments, setCoachAssessments] = useState([])
   const [
@@ -1643,6 +1654,22 @@ export default function Performance() {
       const authUser = await getAuthUser()
       const currentProfileId = await getOrCreateProfile(authUser)
       setProfileId(currentProfileId)
+
+      const { data: ownDescriptionRow, error: descriptionLoadError } = await supabase
+        .from('player_profiles')
+        .select('skill_assessment_description')
+        .eq('user_id', authUser.id)
+        .maybeSingle()
+      // An optional profile-description query must never block match history,
+      // skill ratings, coaching records, or the rest of the Performance page.
+      // This can fail before the SQL migration is applied or under existing RLS.
+      if (descriptionLoadError) {
+        console.warn('Optional skill description unavailable:', descriptionLoadError)
+      } else {
+        const savedDescription = ownDescriptionRow?.skill_assessment_description || ''
+        setSkillDescription(savedDescription)
+        setDraftSkillDescription(savedDescription)
+      }
 
       const {
         data: equipmentRow,
@@ -2537,6 +2564,37 @@ export default function Performance() {
     }
   }
 
+  const generateSkillDescription = async () => {
+    if (generatingSkillDescription) return
+    setGeneratingSkillDescription(true)
+    setSkillDescriptionError('')
+    try {
+      const ratingPayload = Object.fromEntries(SKILL_COLUMNS.map((skill, index) => [
+        skill.column, Math.max(1, Math.min(100, Number(skillVals[index]) || 1)),
+      ]))
+      const { data, error } = await supabase.functions.invoke('shuttletrack-skill-writing', {
+        method: 'POST',
+        body: {
+          ratings: ratingPayload,
+          notes: skillWritingNotes.trim().slice(0, 1000),
+          tone: skillWritingTone,
+        },
+      })
+      if (error) {
+        let detail = null
+        try { detail = await error.context?.json?.() } catch { /* retain SDK message */ }
+        throw new Error(detail?.error || error.message || 'Unable to generate description.')
+      }
+      if (!data?.description) throw new Error('AI did not return a description.')
+      setDraftSkillDescription(String(data.description).slice(0, 1500))
+    } catch (writeError) {
+      console.error('AI skill description error:', writeError)
+      setSkillDescriptionError(writeError.message || 'Unable to generate a description. You can write one manually.')
+    } finally {
+      setGeneratingSkillDescription(false)
+    }
+  }
+
   const handleUpdateSkills = async () => {
     setIsSaving(true)
 
@@ -2570,6 +2628,26 @@ export default function Performance() {
 
       if (error) throw error
 
+      const { data: descriptionSaved, error: descriptionSaveError } = await supabase
+        .from('player_profiles')
+        .update({ skill_assessment_description: draftSkillDescription.trim().slice(0, 1500) })
+        .eq('user_id', authUser.id)
+        .select('skill_assessment_description')
+        .single()
+      // Skill scores have already saved. Do not report the entire assessment
+      // as failed or lose the score update because the optional description
+      // column/policy is not configured yet.
+      if (descriptionSaveError) {
+        console.warn('Optional skill description could not be saved:', descriptionSaveError)
+        setSkillDescriptionError(
+          'Your six skill ratings were saved, but the description was not saved. Please check the skill-description database setup and try again.'
+        )
+        window.alert('Skill ratings saved. The optional description could not be saved: ' + descriptionSaveError.message)
+      } else {
+        setSkillDescription(descriptionSaved?.skill_assessment_description || '')
+        setSkillDescriptionError('')
+      }
+
       const { data: refreshedHistory, error: historyError } = await supabase
         .from('player_skill_rating_history').select('*')
         .eq('player_id', currentProfileId).order('recorded_at', { ascending: true })
@@ -2591,6 +2669,44 @@ export default function Performance() {
       alert(error.message || 'Failed to save skills')
     } finally {
       setIsSaving(false)
+    }
+  }
+
+  // AI assists only: the player reviews and saves the generated plan manually.
+  // Existing coach-assigned plans and skill verification are not modified.
+  const generatePersonalPerformancePlan = async () => {
+    if (generatingPersonalPlan || !user?.id || hasCoach) return
+    if (planText.trim() && !window.confirm('Replace your current action-plan draft with an AI suggestion? Your saved plan will not change until you click Save Action Plan.')) return
+    setGeneratingPersonalPlan(true)
+    setPersonalPlanAIError('')
+    try {
+      const { data, error } = await supabase.functions.invoke('shuttletrack-ai-action-plan', {
+        method: 'POST',
+        body: {
+          notes: aiPlanNotes.trim().slice(0, 800),
+          tone: aiPlanTone,
+        },
+      })
+      if (error) {
+        let detail = null
+        try { detail = await error.context?.json?.() } catch { /* keep SDK error */ }
+        throw new Error(detail?.error || detail?.message || error.message || 'Unable to generate an action plan.')
+      }
+      if (!data?.plan || !String(data.plan).trim()) {
+        throw new Error('AI did not return an action plan.')
+      }
+      // A successful generation starts a NEW UNSAVED draft. Never update Supabase
+      // until Save Action Plan is clicked. Cancel Edit restores the saved record.
+      setPlanText(String(data.plan).trim().slice(0, 1000))
+      setPlanDeadline('')
+      setPlanCompletion(0)
+      setEditingPersonalPlan(true)
+      setShowPersonalPlanAIModal(false)
+    } catch (planError) {
+      console.error('Generate personal action plan error:', planError)
+      setPersonalPlanAIError(planError.message || 'AI unavailable. You can still write your plan manually.')
+    } finally {
+      setGeneratingPersonalPlan(false)
     }
   }
 
@@ -3688,6 +3804,9 @@ export default function Performance() {
                         : SKILL_COLUMNS.map(() => 1)
                     )
                     setExpandedSkillDemo(null)
+                    setDraftSkillDescription(skillDescription)
+                    setSkillWritingNotes('')
+                    setSkillDescriptionError('')
                     setShowSkillModal(true)
                   }}
                 >
@@ -3725,6 +3844,7 @@ export default function Performance() {
               </div>
             </div>
           </div>
+
 
           <div
             className="performanceVerificationNote"
@@ -4215,7 +4335,14 @@ export default function Performance() {
         <div className={styles.card} style={{ minWidth: 0 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
             <div className={styles.cardTitle}>My Performance Action Plan</div>
-            <span style={{ borderRadius: 999, padding: '4px 10px', background: '#E8EFFE', color: '#1A5FFF', fontSize: 12, fontWeight: 700 }}>Self-managed</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" className={styles.btnOutline}
+                disabled={generatingPersonalPlan || savingPersonalPlan}
+                onClick={() => { setPersonalPlanAIError(''); setShowPersonalPlanAIModal(true) }}>
+                ✦ AI Generate Plan
+              </button>
+              <span style={{ borderRadius: 999, padding: '4px 10px', background: '#E8EFFE', color: '#1A5FFF', fontSize: 12, fontWeight: 700 }}>Self-managed</span>
+            </div>
           </div>
           <p style={{ color: C.muted, fontSize: 14, lineHeight: 1.6, margin: '12px 0' }}>
             Set clear badminton performance goals. Describe the skills you want to improve and how often you will practise.
@@ -4253,6 +4380,65 @@ export default function Performance() {
       )}
 
       </div>
+
+      {showPersonalPlanAIModal && !hasCoach && (
+        <div className={styles.modalOverlay} role="presentation"
+          onClick={event => {
+            if (event.target === event.currentTarget && !generatingPersonalPlan) {
+              setShowPersonalPlanAIModal(false)
+            }
+          }}>
+          <div className={styles.modal} role="dialog" aria-modal="true"
+            aria-labelledby="performance-ai-plan-title"
+            style={{ maxWidth: 540, width: 'min(92vw, 540px)', maxHeight: '90vh', overflowY: 'auto' }}>
+            <div className={styles.modalHead}>
+              <div className={styles.modalTitle} id="performance-ai-plan-title">✦ AI Performance Action Plan</div>
+              <button type="button" className={styles.modalClose}
+                aria-label="Close AI action plan popup"
+                disabled={generatingPersonalPlan}
+                onClick={() => setShowPersonalPlanAIModal(false)}>×</button>
+            </div>
+            <p style={{ fontSize: 13, color: C.muted, lineHeight: 1.6, margin: '0 0 14px' }}>
+              Gemini suggests a training plan based on your saved skill ratings and recent matches.
+              You can edit its suggestion before saving. Your saved plan stays unchanged until you save.
+            </p>
+            <label className={styles.formLabel} htmlFor="ai-personal-plan-notes">Training goals or notes (optional)</label>
+            <textarea id="ai-personal-plan-notes" className={styles.formTextarea} rows={3} maxLength={800}
+              placeholder="e.g. I struggle with drop shots and want two training sessions per week."
+              value={aiPlanNotes} onChange={event => setAiPlanNotes(event.target.value)}
+              disabled={generatingPersonalPlan}
+              style={{ width: '100%', boxSizing: 'border-box', resize: 'vertical', marginBottom: 12 }} />
+            <label className={styles.formLabel} htmlFor="ai-personal-plan-tone">Plan style</label>
+            <select id="ai-personal-plan-tone" className={styles.formSelect} value={aiPlanTone}
+              disabled={generatingPersonalPlan}
+              onChange={event => setAiPlanTone(event.target.value)}
+              style={{ width: '100%', marginBottom: 12 }}>
+              <option value="practical">Practical</option>
+              <option value="beginner">Beginner-friendly</option>
+              <option value="concise">Short and simple</option>
+            </select>
+            {!hasSkillRecord && <div style={{ color: C.muted, fontSize: 12, marginBottom: 10 }}>
+              Save your skill self-assessment before generating a personal action plan.
+            </div>}
+            {personalPlanAIError && <div role="alert" style={{ color: '#B91C1C', fontSize: 12, lineHeight: 1.5, marginBottom: 10 }}>
+              {personalPlanAIError}
+            </div>}
+            <p style={{ color: C.muted, fontSize: 11, lineHeight: 1.6 }}>
+              Each generation uses one of five daily requests. After generation, the draft deadline
+              is cleared and completion returns to 0%. Cancel Edit restores your previous saved plan.
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap', marginTop: 16 }}>
+              <button type="button" className={styles.btnOutline}
+                disabled={generatingPersonalPlan} onClick={() => setShowPersonalPlanAIModal(false)}>Cancel</button>
+              <button type="button" className={styles.btnPrimary}
+                disabled={generatingPersonalPlan || savingPersonalPlan || !hasSkillRecord}
+                onClick={generatePersonalPerformancePlan}>
+                {generatingPersonalPlan ? 'Generating action plan...' : '✦ Generate Action Plan'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showUpcomingModal && editingUpcoming && (
         <div
@@ -6240,6 +6426,56 @@ export default function Performance() {
                 </div>
               </div>
             ))}
+
+            <div style={{ marginTop: 18, padding: 15, background: C.soft,
+              border: `1px solid ${C.line}`, borderRadius: 12 }}>
+              <label htmlFor="skill-self-description" style={{ display: 'block', fontSize: 14,
+                fontWeight: 700, color: C.text, marginBottom: 6 }}>
+                Overall skill self-assessment description (optional)
+              </label>
+              <div style={{ color: C.muted, fontSize: 12, lineHeight: 1.55, marginBottom: 10 }}>
+                Explain why you gave yourself these six ratings. You can write your own description or use AI to help draft one.
+                Your saved description can be viewed by other ShuttleTrack users who can view your profile.
+              </div>
+              <textarea id="skill-self-description" className={styles.formTextarea}
+                value={draftSkillDescription} maxLength={1500} rows={5}
+                placeholder="For example: My smash and defense feel stronger, but I need to improve movement and shot consistency..."
+                onChange={event => setDraftSkillDescription(event.target.value)}
+                style={{ width: '100%', boxSizing: 'border-box', resize: 'vertical', minHeight: 110 }} />
+              <div style={{ textAlign: 'right', fontSize: 11, color: C.muted }}>{draftSkillDescription.length}/1500</div>
+              <label htmlFor="skill-writing-notes" style={{ display: 'block', fontSize: 12,
+                fontWeight: 700, color: C.text, marginTop: 10, marginBottom: 5 }}>
+                Personal notes for AI (optional)
+              </label>
+              <textarea id="skill-writing-notes" className={styles.formTextarea} rows={2}
+                maxLength={1000} value={skillWritingNotes}
+                onChange={event => setSkillWritingNotes(event.target.value)}
+                placeholder="What can you do well? What challenges do you experience in matches?"
+                style={{ width: '100%', boxSizing: 'border-box', resize: 'vertical' }} />
+              <div style={{ display: 'flex', alignItems: 'center', gap: 9, flexWrap: 'wrap', marginTop: 10 }}>
+                <label htmlFor="skill-writing-tone" style={{ fontSize: 12, color: C.text }}>Writing style</label>
+                <select id="skill-writing-tone" className={styles.formSelect}
+                  value={skillWritingTone} onChange={event => setSkillWritingTone(event.target.value)}>
+                  <option value="natural">Natural</option>
+                  <option value="professional">Professional</option>
+                  <option value="short">Short</option>
+                </select>
+                <button type="button" className={styles.btnOutline}
+                  disabled={generatingSkillDescription || isSaving}
+                  onClick={generateSkillDescription}>
+                  {generatingSkillDescription ? 'Generating...' : '✦ AI Help Me Write'}
+                </button>
+              </div>
+              <div style={{ fontSize: 11, color: C.muted, marginTop: 9, lineHeight: 1.5 }}>
+                AI provides an editable draft based on your ratings and notes. Check its accuracy before saving.
+                Generating uses a request; writing and saving manually does not.
+              </div>
+              {skillDescriptionError && (
+                <div role="alert" style={{ fontSize: 12, color: '#B91C1C', marginTop: 8 }}>
+                  {skillDescriptionError}
+                </div>
+              )}
+            </div>
 
             <div
               style={{

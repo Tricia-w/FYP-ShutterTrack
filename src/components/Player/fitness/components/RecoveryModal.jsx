@@ -112,6 +112,8 @@ export default function RecoveryModal({
   const [cropRect, setCropRect] = useState(null)
   const [cameraOpen, setCameraOpen] = useState(false)
   const [cameraError, setCameraError] = useState('')
+  const [unknownBpm, setUnknownBpm] = useState(() => form.hr === '' || form.hr == null)
+  const [showManualPulseHelp, setShowManualPulseHelp] = useState(false)
 
   const fileInputRef = useRef(null)
   const cameraVideoRef = useRef(null)
@@ -2182,6 +2184,7 @@ export default function RecoveryModal({
       }
 
       setDetectedBpm(bpm)
+      setUnknownBpm(false)
       onChange('hr', bpm)
 
       setOcrMessage(
@@ -2938,6 +2941,7 @@ export default function RecoveryModal({
       }
 
       setDetectedBpm(bpm)
+      setUnknownBpm(false)
       onChange('hr', bpm)
 
       setOcrMessage(
@@ -3026,7 +3030,7 @@ export default function RecoveryModal({
 
         <div className={styles.formRow}>
           <label className={styles.formLabel}>
-            Resting heart rate
+            Resting heart rate (optional)
           </label>
 
           <div style={{ position: 'relative' }}>
@@ -3037,7 +3041,8 @@ export default function RecoveryModal({
               max="220"
               inputMode="numeric"
               placeholder="e.g. 62"
-              value={hrValue}
+              value={unknownBpm ? '' : hrValue}
+              disabled={unknownBpm || saving || ocrLoading}
               onChange={e => {
                 setDetectedBpm(null)
                 onChange('hr', e.target.value)
@@ -3059,6 +3064,27 @@ export default function RecoveryModal({
             >
               BPM
             </span>
+          </div>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 9, fontSize: 12, color: 'var(--text, #0D1B3E)', cursor: saving || ocrLoading ? 'default' : 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={unknownBpm}
+              disabled={saving || ocrLoading}
+              onChange={e => {
+                const checked = e.target.checked
+                setUnknownBpm(checked)
+                if (checked) {
+                  onChange('hr', '')
+                  setDetectedBpm(null)
+                  setOcrMessage('')
+                }
+              }}
+              style={{ width: 16, height: 16, flexShrink: 0, margin: 0, accentColor: '#1A5FFF' }}
+            />
+            I don't know my resting heart rate
+          </label>
+          <div style={{ marginTop: 5, fontSize: 11, color: 'var(--text-muted, #8892A4)', lineHeight: 1.45 }}>
+            BPM is optional. Your Recovery Score can still be calculated without it.
           </div>
         </div>
       </div>
@@ -3128,8 +3154,21 @@ export default function RecoveryModal({
             lineHeight: 1.45,
           }}
         >
-          Snap a photo or upload an image to detect BPM automatically.
+          Snap a photo or upload an image to detect BPM automatically. These are optional.
         </div>
+        <button
+          type="button"
+          onClick={() => setShowManualPulseHelp(current => !current)}
+          aria-expanded={showManualPulseHelp}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 5, marginTop: 7, padding: 0, color: 'var(--primary, #1A5FFF)', fontSize: 12, fontWeight: 700, border: 'none', background: 'transparent', cursor: 'pointer', textAlign: 'left' }}
+        >
+          {showManualPulseHelp ? 'Hide' : 'How to measure BPM without a device'}
+        </button>
+        {showManualPulseHelp && (
+          <div style={{ marginTop: 8, padding: '10px 12px', borderRadius: 10, border: '1px solid var(--line, #DCE5F5)', background: 'var(--soft, #F7F9FF)', color: 'var(--text, #0D1B3E)', fontSize: 12, lineHeight: 1.6 }}>
+            Rest quietly for about 5 minutes. Place your index and middle fingers gently on the thumb-side of your wrist, then count your pulse for 30 seconds and multiply by 2. For example, 36 beats × 2 = 72 BPM. Enter the result above if you wish. Do not guess if you cannot find your pulse.
+          </div>
+        )}
 
         {cameraError && (
           <div
@@ -3577,7 +3616,7 @@ export default function RecoveryModal({
               marginTop: 4,
             }}
           >
-            1 = not tired, 10 = very tired
+            0 = not tired, 10 = extremely tired
           </div>
         </div>
 
@@ -3598,7 +3637,7 @@ export default function RecoveryModal({
               marginTop: 4,
             }}
           >
-            1 = no ache, 10 = very painful
+            0 = no soreness, 10 = worst imaginable soreness
           </div>
         </div>
       </div>

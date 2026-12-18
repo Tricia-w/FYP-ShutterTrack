@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import NotificationBell from '../Notifications/NotificationBell'
 import { supabase } from '../../lib/supabase'
 import MonthlyTrendLineChart from '../Layout/MonthlyTrendLineChart'
+import CoachServicePayments from './expenses/CoachServicePayments'
+import RecurringExpenses from './expenses/RecurringExpenses'
 import styles from '../Layout/Pages.module.css'
 import Loader from '../Loader/Loader'
 import useLoadingDelay from '../Loader/LoadingDelay'
@@ -13,6 +15,7 @@ const categoryInfo = {
   Stringing: { label: 'Stringing', badge: 'purple', color: '#7C3AED' },
   Transport: { label: 'Transport', badge: 'amber', color: '#F59E0B' },
   Other: { label: 'Other', badge: 'gray', color: '#8892A4' },
+  'Coaching Fees': { label: 'Coaching fees', badge: 'purple', color: '#7C3AED' },
 }
 
 const MONTH_NAMES_LONG = [
@@ -253,11 +256,57 @@ function formatRMNoDecimal(v) {
   return `RM ${Math.round(Number(v || 0))}`
 }
 
+function getLocalDateISO(value) {
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return ''
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
 function getTodayISO() {
   const d = new Date()
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
     d.getDate()
   ).padStart(2, '0')}`
+}
+
+const RECEIPT_BUCKET = 'shuttletrack-payment-receipts'
+const RECEIPT_LIMIT = 5 * 1024 * 1024
+const RECEIPT_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf']
+
+function validateReceiptFile(file) {
+  if (!file) return
+  if (!RECEIPT_TYPES.includes(file.type)) throw new Error('Choose a JPG, PNG, WebP image or PDF.')
+  if (file.size > RECEIPT_LIMIT) throw new Error('Receipt must be 5 MB or smaller.')
+}
+
+async function uploadPaymentReceipt(userId, kind, recordId, file) {
+  validateReceiptFile(file)
+  if (!userId || !recordId || !file) throw new Error('Missing receipt or payment record.')
+  const suffix = file.type === 'application/pdf' ? 'pdf'
+    : file.type === 'image/png' ? 'png' : file.type === 'image/webp' ? 'webp' : 'jpg'
+  const unique = `${Date.now()}-${Math.random().toString(36).slice(2)}`
+  const path = `${userId}/${kind}/${recordId}/${unique}.${suffix}`
+  const { error } = await supabase.storage.from(RECEIPT_BUCKET)
+    .upload(path, file, { contentType: file.type, upsert: false, cacheControl: '3600' })
+  if (error) throw error
+  return path
+}
+
+async function viewPaymentReceipt(path) {
+  if (!path) return
+  // Open during the click so browsers do not block the tab after awaiting a signed URL.
+  const tab = window.open('about:blank', '_blank')
+  if (tab) tab.opener = null
+  try {
+    const { data, error } = await supabase.storage.from(RECEIPT_BUCKET)
+      .createSignedUrl(path, 120)
+    if (error || !data?.signedUrl) throw error || new Error('Receipt could not be opened.')
+    if (tab) tab.location.replace(data.signedUrl)
+    else window.location.assign(data.signedUrl)
+  } catch (error) {
+    if (tab) tab.close()
+    throw error
+  }
 }
 
 function createEmptyExpenseForm() {
@@ -266,6 +315,8 @@ function createEmptyExpenseForm() {
     category: 'Court',
     desc: '',
     amount: '',
+    payment_status: 'paid',
+    recurrence: 'once',
   }
 }
 
@@ -304,7 +355,67 @@ function getCategoryBadgeClass(color) {
   return styles.badgeGray
 }
 
-function ExpenseModal({ title, form, onChange, onSave, onClose, onDelete }) {
+const PERSONAL_EXPENSE_CATEGORIES = ['Court', 'Equipment', 'Shuttlecocks', 'Stringing', 'Transport', 'Coaching Fees', 'Other']
+const CUSTOM_CATEGORY_OPTION = '__custom_expense_category__'
+
+function ExpenseModal({ title, form, onChange, onSave, onClose, onDelete, savedCategories = [], onSaveCategory, onRemoveCategory, onReceiptSelected, receiptPath }) {
+  const [categoryBusy, setCategoryBusy] = useState(false)
+  const [categoryError, setCategoryError] = useState('')
+  const savedCategoryNames = savedCategories.map(item => item.name)
+  const knownCategories = [...PERSONAL_EXPENSE_CATEGORIES, ...savedCategoryNames]
+
+  const [customCategoryOpen, setCustomCategoryOpen] = useState(
+    () => Boolean(form.category && !knownCategories.includes(form.category))
+  )
+  const [customCategoryText, setCustomCategoryText] = useState(
+    () => !knownCategories.includes(form.category) ? form.category : ''
+  )
+  const categoryIsCustom = customCategoryOpen || !knownCategories.includes(form.category)
+  const saveCustomCategory = async () => {
+    setCategoryError('')
+    const name = customCategoryText.trim().replace(/\s+/g, ' ')
+    if (!name || name.length > 60) {
+      setCategoryError('Enter a category name (1–60 characters).')
+      return
+    }
+    setCategoryBusy(true)
+    try {
+      const savedName = await onSaveCategory(name)
+      setCustomCategoryOpen(false)
+      onChange('category', savedName)
+    } catch (error) {
+      setCategoryError(error?.message || 'Unable to save category.')
+    } finally {
+      setCategoryBusy(false)
+    }
+  }
+  const removeSavedCategory = async item => {
+    if (!window.confirm(`Remove "${item.name}" from your saved categories? Existing expense records will not be changed.`)) return
+    setCategoryBusy(true)
+    setCategoryError('')
+    try {
+      await onRemoveCategory(item)
+      if (form.category === item.name) {
+        setCustomCategoryOpen(false)
+        setCustomCategoryText('')
+        onChange('category', 'Other')
+      }
+    } catch (error) {
+      setCategoryError(error?.message || 'Unable to remove category.')
+    } finally {
+      setCategoryBusy(false)
+    }
+  }
+  const setCategoryChoice = value => {
+    if (value === CUSTOM_CATEGORY_OPTION) {
+      setCustomCategoryOpen(true)
+      setCustomCategoryText('')
+      onChange('category', '')
+    } else {
+      setCustomCategoryOpen(false)
+      onChange('category', value)
+    }
+  }
 
   return (
     <div
@@ -318,27 +429,80 @@ function ExpenseModal({ title, form, onChange, onSave, onClose, onDelete }) {
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
           <div className={styles.formRow}>
-            <label className={styles.formLabel}>Date</label>
-            <input
-              className={styles.formInput}
-              type="date"
-              value={form.date}
-              onChange={e => onChange('date', e.target.value)}
-            />
+            {form.recurrence === 'monthly' ? (
+              <>
+                <label className={styles.formLabel}>Start month</label>
+                <input
+                  className={styles.formInput}
+                  type="month"
+                  value={(form.date || '').slice(0, 7)}
+                  onChange={e => {
+                    const month = e.target.value
+                    if (month) onChange('date', `${month}-${String(Number((form.date || '').slice(8, 10)) || 1).padStart(2, '0')}`)
+                  }}
+                />
+              </>
+            ) : (
+              <>
+                <label className={styles.formLabel}>Expense / due date</label>
+                <input
+                  className={styles.formInput}
+                  type="date"
+                  value={form.date}
+                  onChange={e => onChange('date', e.target.value)}
+                />
+              </>
+            )}
           </div>
           <div className={styles.formRow}>
             <label className={styles.formLabel}>Category</label>
             <select
               className={styles.formSelect}
-              value={form.category}
-              onChange={e => onChange('category', e.target.value)}
+              value={categoryIsCustom ? CUSTOM_CATEGORY_OPTION : form.category}
+              onChange={e => setCategoryChoice(e.target.value)}
             >
-              <option>Court</option>
-              <option>Equipment</option>
-              <option>Stringing</option>
-              <option>Transport</option>
-              <option>Other</option>
+              {PERSONAL_EXPENSE_CATEGORIES.map(category => (
+                <option key={category} value={category}>{category}</option>
+              ))}
+              {savedCategories.map(item => (
+                <option key={item.id} value={item.name}>{item.name}</option>
+              ))}
+              <option value={CUSTOM_CATEGORY_OPTION}>+ Add custom category...</option>
             </select>
+            {categoryIsCustom && (
+              <div style={{ display: 'flex', gap: 7, marginTop: 8, alignItems: 'center' }}>
+                <input
+                  className={styles.formInput}
+                  aria-label="Custom expense category"
+                  placeholder="e.g. Tournament fees"
+                  maxLength={60}
+                  value={customCategoryText}
+                  onChange={e => {
+                    setCustomCategoryText(e.target.value)
+                    onChange('category', e.target.value)
+                    setCategoryError('')
+                  }}
+                  style={{ minWidth: 0, flex: '1 1 auto' }}
+                />
+                <button type="button" className={styles.btnOutline} disabled={categoryBusy || !customCategoryText.trim()} onClick={saveCustomCategory} style={{ flexShrink: 0, fontSize: 11, padding: '8px 10px' }}>
+                  {categoryBusy ? 'Saving...' : 'Save Category'}
+                </button>
+              </div>
+            )}
+            {savedCategories.length > 0 && (
+              <div style={{ marginTop: 7, fontSize: 11, color: C.muted }}>
+                <div style={{ marginBottom: 5 }}>Saved categories (click × to remove)</div>
+                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                  {savedCategories.map(item => (
+                    <span key={item.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '3px 7px', border: `1px solid ${C.line}`, borderRadius: 8 }}>
+                      {item.name}
+                      <button type="button" disabled={categoryBusy} title={`Remove ${item.name}`} aria-label={`Remove saved category ${item.name}`} onClick={() => removeSavedCategory(item)} style={{ border: 0, background: 'transparent', color: '#DC2626', cursor: 'pointer', padding: 0 }}>×</button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            {categoryError && <div role="alert" style={{ color: '#DC2626', fontSize: 11, marginTop: 6 }}>{categoryError}</div>}
           </div>
         </div>
         <div className={styles.formRow}>
@@ -360,7 +524,67 @@ function ExpenseModal({ title, form, onChange, onSave, onClose, onDelete }) {
             onChange={e => onChange('amount', e.target.value)}
           />
         </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
+        {!onDelete && title === 'Add Expense' && <div className={styles.formRow}>
+          <label className={styles.formLabel}>Payment type</label>
+          <select className={styles.formSelect} value={form.recurrence || 'once'}
+            onChange={e => {
+              const nextType = e.target.value
+              onChange('recurrence', nextType)
+              if (nextType === 'monthly') onChange('payment_status', 'unpaid')
+              if (nextType === 'once' && form.date) {
+                const year = Number(form.date.slice(0, 4))
+                const month = Number(form.date.slice(5, 7))
+                const day = Number(form.date.slice(8, 10))
+                const lastDay = new Date(year, month, 0).getDate()
+                onChange('date', `${form.date.slice(0, 7)}-${String(Math.min(day || 1, lastDay)).padStart(2, '0')}`)
+              }
+            }}>
+            <option value="once">One-time expense</option>
+            <option value="monthly">Monthly recurring expense</option>
+          </select>
+          {form.recurrence === 'monthly' && (
+            <div style={{ marginTop: 14, display: 'flex', flexDirection: 'column', gap: 9 }}>
+              <div>
+                <label className={styles.formLabel} htmlFor="monthly-expense-due-day">Due day each month</label>
+                <select
+                  id="monthly-expense-due-day"
+                  className={styles.formSelect}
+                  value={String(Number((form.date || '').slice(8, 10)) || 1)}
+                  onChange={e => onChange('date', `${(form.date || getTodayISO()).slice(0, 7)}-${String(e.target.value).padStart(2, '0')}`)}
+                >
+                  {Array.from({ length: 31 }, (_, index) => index + 1).map(day => (
+                    <option key={day} value={String(day)}>Day {day}</option>
+                  ))}
+                </select>
+              </div>
+              <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.55, paddingTop: 4 }}>
+                One unpaid charge per month, starting from your chosen month. For shorter months, the last day is used. You can edit or pause future charges under Recurring Expenses.
+              </div>
+            </div>
+          )}
+        </div>}
+        {form.recurrence !== 'monthly' && <div className={styles.formRow}>
+          <label className={styles.formLabel}>Payment status</label>
+          <select className={styles.formSelect} value={form.payment_status || 'paid'}
+            onChange={e => onChange('payment_status', e.target.value)}>
+            <option value="paid">Paid — include in Expense Log</option>
+            <option value="unpaid">Not Paid — show in Upcoming Payments</option>
+          </select>
+          <div style={{ fontSize: 11, marginTop: 5, color: C.muted }}>
+            Unpaid amounts stay in Upcoming Payments after the due date until marked paid.
+          </div>
+        </div>}
+        {form.recurrence !== 'monthly' && <div className={styles.formRow}>
+          <label className={styles.formLabel}>Receipt / proof (optional)</label>
+          <input type="file" className={styles.formInput} accept="image/jpeg,image/png,image/webp,application/pdf"
+            onChange={e => onReceiptSelected?.(e.target.files?.[0] || null)} />
+          {receiptPath && <button type="button" className={styles.btnOutline} style={{ marginTop:7, fontSize:12 }}
+            onClick={async () => { try { await viewPaymentReceipt(receiptPath) } catch (e) { window.alert(e.message) } }}>
+            View saved receipt
+          </button>}
+          <div style={{ fontSize:11, color:C.muted, marginTop:4 }}>JPG, PNG, WebP or PDF, up to 5 MB</div>
+        </div>}
+        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 22, paddingTop: 10, gap: 12 }}>
           {onDelete ? (
             <button
               onClick={onDelete}
@@ -593,6 +817,111 @@ function GroupExpenseManager({ currentUserId, onGroupChanged }) {
   const [playerSearchError, setPlayerSearchError] = useState('')
   const [expandedId, setExpandedId] = useState(null)
   const [busyId, setBusyId] = useState(null)
+  const [groupProofs, setGroupProofs] = useState({})
+  const [groupPaymentDetail, setGroupPaymentDetail] = useState(null)
+  const [groupProofFile, setGroupProofFile] = useState(null)
+  const [groupProofNote, setGroupProofNote] = useState('')
+  const [groupProofError, setGroupProofError] = useState('')
+  const [groupCorrectionOpen, setGroupCorrectionOpen] = useState(false)
+  const [groupCorrectionReason, setGroupCorrectionReason] = useState('')
+  const [chatInviteWarning, setChatInviteWarning] = useState('')
+  const initialInviteSyncDone = useRef(false)
+  const inviteSyncInProgress = useRef(new Set())
+
+  // Keep the Expenses record as the source of truth. A DM card is only a link
+  // to that record, not a second invitation. Handles older pending expenses too.
+  const syncGroupExpenseChatInvites = useCallback(async (expenseRows) => {
+    if (!currentUserId) return
+    const errors = []
+    const eligible = (expenseRows || []).filter(expense =>
+      expense.created_by === currentUserId && expense.status === 'active')
+    for (const expense of eligible) {
+      for (const participant of (expense.group_expense_participants || [])) {
+        if (!participant.user_id || participant.user_id === currentUserId ||
+          participant.request_status !== 'pending') continue
+        const marker = `[[st-group-expense:${expense.id}:${participant.id}]]`
+        if (inviteSyncInProgress.current.has(marker)) continue
+        inviteSyncInProgress.current.add(marker)
+        try {
+          const { data: opened, error: openError } = await supabase.rpc('st_open_dm', {
+            p_other: participant.user_id,
+          })
+          if (openError) throw openError
+          const conversationId = typeof opened === 'string' ? opened :
+            (opened?.id || opened?.conversation_id)
+          if (!conversationId) throw new Error('Could not open the participant conversation.')
+          // Search by the participant's unique, stored invitation marker. Search
+          // ALL message types so previously delivered cards are not duplicated.
+          const { data: previous, error: previousError } = await supabase
+            .from('st_direct_messages')
+            .select('id')
+            .eq('conversation_id', conversationId)
+            .eq('sender_id', currentUserId)
+            .ilike('body', `%${marker}%`)
+            .limit(1)
+          if (previousError) throw previousError
+          if ((previous || []).length) continue
+          const content = `Group expense: ${expense.title}\nYour share: RM ${Number(participant.amount_owed || 0).toFixed(2)}\n${marker}`
+          // st_send_dm validates invitation kinds independently. The database
+          // already created the *actual* expense invitation, so send a normal
+          // DM and render it as a group expense card using its linked marker.
+          // Do not pass an unsupported group_expense invitation/reference.
+          const { error: sendError } = await supabase.rpc('st_send_dm', {
+            p_conversation: conversationId,
+            p_body: content,
+            p_kind: 'text',
+            p_invite_type: null,
+            p_reference: null,
+          })
+          if (sendError) throw sendError
+        } catch (error) {
+          console.error('Group expense chat invitation:', expense.id, participant.id, error)
+          errors.push(`${participant.player_name || 'Participant'}: ${error.message || 'Chat delivery failed'}`)
+        } finally {
+          inviteSyncInProgress.current.delete(marker)
+        }
+      }
+    }
+    if (errors.length) setChatInviteWarning(`The group expense was saved, but some chat cards could not be delivered: ${errors.join('; ')}`)
+    else setChatInviteWarning('')
+  }, [currentUserId])
+
+
+
+  // Chat updates are informational: the existing Expenses RPC remains authoritative.
+  // One marker per successful action; repeated sends with the same marker are skipped.
+  const sendGroupExpenseChatUpdate = async ({ participant, expense, action, detail = '', recipientId, token }) => {
+    if (!participant?.id || !expense?.id || !recipientId || recipientId === currentUserId) return
+    const marker = `[[st-group-update:${expense.id}:${participant.id}:${action}:${token}]]`
+    try {
+      const { data: opened, error: openError } = await supabase.rpc('st_open_dm', { p_other: recipientId })
+      if (openError) throw openError
+      const conversationId = typeof opened === 'string' ? opened : (opened?.id || opened?.conversation_id)
+      if (!conversationId) throw new Error('Could not open the chat conversation.')
+      const { data: existing, error: checkError } = await supabase.from('st_direct_messages')
+        .select('id').eq('conversation_id', conversationId).ilike('body', `%${marker}%`).limit(1)
+      if (checkError) throw checkError
+      if (existing?.length) return
+      const amount = `RM ${Number(participant.amount_owed || 0).toFixed(2)}`
+      const labels = {
+        accept: `${participant.player_name || 'A player'} accepted the group expense request.`,
+        decline: `${participant.player_name || 'A player'} declined the group expense request.`,
+        paid: `${participant.player_name || 'A player'} submitted payment of ${amount} for confirmation.`,
+        confirmed: `Your payment of ${amount} has been confirmed.`,
+        correction: `A correction was requested for your payment of ${amount}. Please check Expenses.`,
+      }
+      const body = `Group expense: ${expense.title || 'Shared expense'}\n${labels[action] || 'Group expense updated.'}${detail ? `\n${detail}` : ''}\n${marker}`
+      const { error: sendError } = await supabase.rpc('st_send_dm', {
+        p_conversation: conversationId, p_body: body, p_kind: 'text', p_invite_type: null, p_reference: null,
+      })
+      if (sendError) throw sendError
+    } catch (chatError) {
+      console.warn('Group expense updated, but chat notification was not delivered:', chatError)
+      setChatInviteWarning(`Expense was updated, but the chat notification could not be delivered: ${chatError.message || 'Unknown error'}`)
+    }
+  }
+  const groupActionToken = () => (typeof crypto !== 'undefined' && crypto.randomUUID)
+    ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`
 
   const load = useCallback(async () => {
     if (!currentUserId) return
@@ -608,9 +937,24 @@ function GroupExpenseManager({ currentUserId, onGroupChanged }) {
     if (expenseRes.error) console.error('Group expense load:', expenseRes.error)
     if (savedRes.error) console.error('Saved group load:', savedRes.error)
     setItems(expenseRes.data || [])
+    // One-time backfill: previously created, still-pending group invitations
+    // also appear in Messages, without duplicating an existing DM card.
+    if (!expenseRes.error && !initialInviteSyncDone.current) {
+      initialInviteSyncDone.current = true
+      void syncGroupExpenseChatInvites(expenseRes.data || [])
+    }
     setSavedGroups(savedRes.data || [])
+    const ids = (expenseRes.data || []).flatMap(expense =>
+      (expense.group_expense_participants || []).map(participant => participant.id))
+    if (ids.length) {
+      const { data: proofs, error: proofError } = await supabase
+        .from('group_expense_payment_proofs').select('*').in('participant_id', ids)
+      if (proofError) console.error('Group payment proof load:', proofError)
+      setGroupProofs(Object.fromEntries((proofs || []).map(proof => [proof.participant_id, proof])))
+    } else setGroupProofs({})
     setLoadingGroups(false)
-  }, [currentUserId])
+    return expenseRes.data || []
+  }, [currentUserId, syncGroupExpenseChatInvites])
 
   useEffect(() => { load() }, [load])
   useEffect(() => {
@@ -697,7 +1041,10 @@ function GroupExpenseManager({ currentUserId, onGroupChanged }) {
     setSaving(false)
     if (error) { alert(error.message || 'Unable to create group expense.'); return }
     resetForm()
-    await load()
+    const updated = await load()
+    await syncGroupExpenseChatInvites((updated || []).filter(expense =>
+      expense.created_by === currentUserId && expense.title === title.trim() &&
+      expense.expense_date === date))
     await onGroupChanged()
   }
   const updateExpense = async () => {
@@ -746,12 +1093,113 @@ function GroupExpenseManager({ currentUserId, onGroupChanged }) {
     await load()
   }
   const handlePayment = async (participant, action) => {
+    const expense = items.find(entry => (entry.group_expense_participants || []).some(p => p.id === participant.id))
+    const recipientId = expense?.created_by === currentUserId ? participant.user_id : expense?.created_by
+    const token = groupActionToken()
     setBusyId(participant.id)
     const { error } = await supabase.rpc('update_group_expense_payment', {
       p_participant_id: participant.id, p_action: action,
     })
     setBusyId(null)
     if (error) { alert(error.message || 'Unable to update payment.'); return }
+    if ((action === 'accept' || action === 'decline') && expense) {
+      await sendGroupExpenseChatUpdate({ participant, expense, action, recipientId, token })
+    }
+    await load()
+    await onGroupChanged()
+  }
+  const openGroupPaymentDetail = (participant, item, owned) => {
+    setGroupPaymentDetail({ participant, item, owned })
+    setGroupProofNote(groupProofs[participant.id]?.payment_note || '')
+    setGroupProofFile(null)
+    setGroupProofError('')
+    setGroupCorrectionOpen(false)
+    setGroupCorrectionReason('')
+  }
+  const submitGroupPaymentProof = async () => {
+    if (!groupPaymentDetail || busyId) return
+    const { participant } = groupPaymentDetail
+    setBusyId(participant.id)
+    setGroupProofError('')
+    try {
+      if (groupProofFile) validateReceiptFile(groupProofFile)
+      if (groupProofNote.length > 500) throw new Error('Payment note must not exceed 500 characters.')
+      const existing = groupProofs[participant.id]
+      let receiptPath = existing?.receipt_path || null
+      let receiptName = existing?.receipt_name || null
+      let receiptType = existing?.receipt_type || null
+      if (groupProofFile) {
+        receiptPath = await uploadPaymentReceipt(currentUserId, 'group', participant.id, groupProofFile)
+        receiptName = groupProofFile.name
+        receiptType = groupProofFile.type
+      }
+      // This RPC calls the existing mark_sent workflow for the first submission.
+      // Resubmissions keep awaiting_confirmation and update proof/status only.
+      const { error } = await supabase.rpc('submit_my_group_payment_proof', {
+        p_participant_id: participant.id,
+        p_receipt_path: receiptPath,
+        p_receipt_name: receiptName,
+        p_receipt_type: receiptType,
+        p_payment_note: groupProofNote.trim() || null,
+      })
+      if (error) throw error
+      await sendGroupExpenseChatUpdate({
+        participant, expense: groupPaymentDetail.item, action: 'paid',
+        recipientId: groupPaymentDetail.item.created_by, token: groupActionToken(),
+      })
+      setGroupPaymentDetail(null)
+      setGroupProofFile(null)
+      await load()
+      await onGroupChanged()
+    } catch (error) {
+      setGroupProofError(error.message || 'Payment submission failed.')
+    } finally { setBusyId(null) }
+  }
+  const requestGroupPaymentCorrection = async () => {
+    if (!groupPaymentDetail || busyId) return
+    const reason = groupCorrectionReason.trim()
+    if (!reason || reason.length > 500) {
+      setGroupProofError('Provide a correction reason of 1–500 characters.')
+      return
+    }
+    const { participant } = groupPaymentDetail
+    setBusyId(participant.id)
+    setGroupProofError('')
+    try {
+      const { error } = await supabase.rpc('request_group_payment_correction', {
+        p_participant_id: participant.id, p_reason: reason,
+      })
+      if (error) throw error
+      await sendGroupExpenseChatUpdate({
+        participant, expense: groupPaymentDetail.item, action: 'correction',
+        recipientId: participant.user_id, token: groupActionToken(),
+        detail: reason ? `Reason: ${reason.slice(0, 300)}` : '',
+      })
+      setGroupCorrectionOpen(false)
+      setGroupCorrectionReason('')
+      setGroupPaymentDetail(null)
+      await load()
+      await onGroupChanged()
+    } catch (error) {
+      setGroupProofError(error.message || 'Unable to request correction.')
+    } finally {
+      setBusyId(null)
+    }
+  }
+  const confirmGroupPayment = async () => {
+    if (!groupPaymentDetail || busyId) return
+    const { participant } = groupPaymentDetail
+    setBusyId(participant.id)
+    const { error } = await supabase.rpc('confirm_group_payment_proof', {
+      p_participant_id: participant.id,
+    })
+    setBusyId(null)
+    if (error) { setGroupProofError(error.message); return }
+    await sendGroupExpenseChatUpdate({
+      participant, expense: groupPaymentDetail.item, action: 'confirmed',
+      recipientId: participant.user_id, token: groupActionToken(),
+    })
+    setGroupPaymentDetail(null)
     await load()
     await onGroupChanged()
   }
@@ -797,7 +1245,11 @@ function GroupExpenseManager({ currentUserId, onGroupChanged }) {
         return <button type="button" disabled={busyId === participant.id}
           aria-label={`Confirm payment received from ${participant.player_name}`}
           title="Tick to confirm payment received"
-          onClick={() => handlePayment(participant, 'confirm_received')}
+          onClick={() => {
+            const expense = items.find(entry => (entry.group_expense_participants || []).some(p => p.id === participant.id))
+            if (expense && participant.user_id) openGroupPaymentDetail(participant, expense, true)
+            else handlePayment(participant, 'confirm_received')
+          }}
           style={{ width: 25, height: 25, display: 'inline-grid', placeItems: 'center',
             border: `1.5px solid ${C.muted}`, borderRadius: 7, background: C.card,
             color: C.text, fontSize: 16, fontWeight: 700, cursor: 'pointer',
@@ -816,14 +1268,28 @@ function GroupExpenseManager({ currentUserId, onGroupChanged }) {
     </span>
     if (participant.request_status === 'accepted' && participant.payment_status === 'unpaid') {
       return <button type="button" className={styles.btnPrimary} disabled={busyId === participant.id}
-        onClick={() => handlePayment(participant, 'mark_sent')} style={{ fontSize: 11, padding: '5px 9px' }}>I've Paid</button>
+        onClick={() => {
+          const expense = items.find(entry => (entry.group_expense_participants || []).some(p => p.id === participant.id))
+          if (expense) openGroupPaymentDetail(participant, expense, false)
+        }} style={{ fontSize: 11, padding: '5px 9px' }}>I've Paid</button>
+    }
+    if (participant.user_id === currentUserId && participant.payment_status === 'awaiting_confirmation') {
+      return <button type="button" className={styles.btnOutline}
+        style={{ fontSize: 11, padding: '5px 9px' }}
+        onClick={() => {
+          const expense = items.find(entry => (entry.group_expense_participants || []).some(p => p.id === participant.id))
+          if (expense) openGroupPaymentDetail(participant, expense, false)
+        }}>{groupProofs[participant.id]?.status === 'correction_requested' ? 'Edit & Resubmit' : 'View / Update Proof'}</button>
     }
     return null
   }
   const displayStatus = participant => {
     if (participant.payment_status === 'paid') return 'Paid'
     if (participant.request_status === 'declined') return 'Declined'
-    if (participant.payment_status === 'awaiting_confirmation') return 'Awaiting confirmation'
+    if (participant.payment_status === 'awaiting_confirmation') {
+      if (groupProofs[participant.id]?.status === 'correction_requested') return 'Correction requested'
+      return 'Awaiting confirmation'
+    }
     if (participant.request_status === 'pending' && participant.user_id) return 'Awaiting acceptance'
     return 'Pending'
   }
@@ -908,12 +1374,13 @@ function GroupExpenseManager({ currentUserId, onGroupChanged }) {
   const paymentStatusStyle = status => {
     if (status === 'Paid') return { color: '#15803D', background: '#DCFCE7' }
     if (status === 'Declined') return { color: '#B91C1C', background: '#FEE2E2' }
-    if (status === 'Awaiting confirmation') return { color: '#B45309', background: '#FEF3C7' }
+    if (status === 'Awaiting confirmation' || status === 'Correction requested') return { color: '#B45309', background: '#FEF3C7' }
     if (status === 'Awaiting acceptance') return { color: '#475569', background: '#F1F5F9' }
     return { color: '#64748B', background: '#F1F5F9' }
   }
 
   return <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+    {chatInviteWarning && <div role="alert" style={{ padding: 12, border: '1px solid #FCD34D', background: '#FFFBEB', color: '#92400E', borderRadius: 10, fontSize: 12 }}>{chatInviteWarning}</div>}
     <div className={styles.card} style={{ padding: '17px 20px' }}>
       <div style={groupPanelCss.row}>
         <div>
@@ -1090,6 +1557,9 @@ function GroupExpenseManager({ currentUserId, onGroupChanged }) {
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
                   <strong style={{ fontSize: 13, whiteSpace: 'nowrap' }}>{formatRM(p.amount_owed)}</strong>
                   {buttons(p, owned, item.status === 'active')}
+                  {(p.user_id && (groupProofs[p.id] || p.payment_status === 'paid')) &&
+                    <button type="button" className={styles.btnOutline} style={{ fontSize:11, padding:'5px 9px' }}
+                      onClick={() => openGroupPaymentDetail(p, item, owned)}>View Details</button>}
                 </div>
               </div>
             })}
@@ -1150,10 +1620,571 @@ function GroupExpenseManager({ currentUserId, onGroupChanged }) {
     </div>
       </div>
     </div>
+    {groupPaymentDetail && (() => {
+      const { participant, item, owned } = groupPaymentDetail
+      const proof = groupProofs[participant.id]
+      const confirmed = participant.payment_status === 'paid'
+      const canSubmit = !owned && !confirmed && (participant.payment_status === 'unpaid' || participant.payment_status === 'awaiting_confirmation')
+      return <div className={styles.modalOverlay} onClick={e => { if (e.target === e.currentTarget && !busyId) setGroupPaymentDetail(null) }}>
+        <div className={styles.modal} style={{ width:'min(95vw, 620px)', maxHeight:'88vh', overflowY:'auto' }}>
+          <div className={styles.modalHead}>
+            <div className={styles.modalTitle}>Group Payment Details</div>
+            <button type="button" className={styles.modalClose} disabled={!!busyId} onClick={() => setGroupPaymentDetail(null)}>✕</button>
+          </div>
+          <div style={{ display:'grid', gap:9, fontSize:13, color:C.text }}>
+            <div><strong>Expense:</strong> {item.title}</div>
+            <div><strong>Player:</strong> {participant.player_name}</div>
+            <div><strong>Share:</strong> {formatRM(participant.amount_owed)}</div>
+            <div><strong>Status:</strong> {displayStatus(participant)}</div>
+            {proof?.correction_reason && <div style={{ color:'#B45309', overflowWrap:'anywhere' }}><strong>Correction requested:</strong> {proof.correction_reason}</div>}
+            {proof?.payment_note && <div style={{ overflowWrap:'anywhere' }}><strong>Payment note:</strong> {proof.payment_note}</div>}
+            {proof?.confirmed_at && <div><strong>Confirmed:</strong> {new Date(proof.confirmed_at).toLocaleString('en-MY')}</div>}
+          </div>
+          <div style={{ marginTop:15, paddingTop:14, borderTop:`1px solid ${C.line}` }}>
+            <div style={{ fontWeight:700, fontSize:13, marginBottom:8 }}>Payment receipt (optional)</div>
+            {proof?.receipt_path
+              ? <button type="button" className={styles.btnOutline}
+                  onClick={async () => { try { await viewPaymentReceipt(proof.receipt_path) } catch (e) { setGroupProofError(e.message) } }}>
+                  View {proof.receipt_type === 'application/pdf' ? 'PDF' : 'Image'} Receipt
+                </button>
+              : <div style={{ fontSize:12, color:C.muted }}>No receipt uploaded yet.</div>}
+            {canSubmit && <>
+              <div className={styles.formRow} style={{ marginTop:12 }}>
+                <label className={styles.formLabel}>Upload / replace proof</label>
+                <input className={styles.formInput} type="file" accept="image/jpeg,image/png,image/webp,application/pdf"
+                  onChange={e => { setGroupProofFile(e.target.files?.[0] || null); setGroupProofError('') }} />
+                <span style={{ fontSize:11, color:C.muted }}>Private JPG, PNG, WebP or PDF · Maximum 5 MB</span>
+              </div>
+              <div className={styles.formRow}>
+                <label className={styles.formLabel}>Payment note (optional)</label>
+                <textarea className={styles.formInput} rows={2} maxLength={500}
+                  value={groupProofNote} onChange={e => setGroupProofNote(e.target.value)}
+                  placeholder="e.g. Bank transfer reference or payment date" />
+              </div>
+              <button type="button" className={styles.btnPrimary} disabled={!!busyId} onClick={submitGroupPaymentProof}>
+                {busyId ? 'Saving...' : proof?.status === 'correction_requested' ? 'Save & Resubmit for Review'
+                  : participant.payment_status === 'unpaid' ? 'Submit Payment for Confirmation' : 'Update Payment Proof'}
+              </button>
+            </>}
+            {owned && !confirmed && participant.payment_status === 'awaiting_confirmation' && <>
+              {!groupCorrectionOpen ? (
+                <div style={{ display:'flex', flexWrap:'wrap', gap:9, marginTop:12 }}>
+                  <button type="button" className={styles.btnPrimary} disabled={!!busyId || proof?.status === 'correction_requested'}
+                    onClick={confirmGroupPayment}>Confirm Received</button>
+                  <button type="button" className={styles.btnOutline} disabled={!!busyId || proof?.status === 'correction_requested'}
+                    onClick={() => { setGroupCorrectionReason(''); setGroupProofError(''); setGroupCorrectionOpen(true) }}>
+                    Request Correction
+                  </button>
+                </div>
+              ) : (
+                <div style={{ marginTop:14, padding:14, border:`1px solid ${C.line}`, borderRadius:12 }}>
+                  <label className={styles.formLabel} htmlFor="group-correction-reason" style={{ display:'block', marginBottom:8 }}>
+                    What should the player correct? <span style={{ color:'#DC2626' }}>*</span>
+                  </label>
+                  <textarea id="group-correction-reason" className={styles.formInput} rows={3} maxLength={500}
+                    value={groupCorrectionReason} onChange={e => { setGroupCorrectionReason(e.target.value); setGroupProofError('') }}
+                    placeholder="e.g. Please upload the bank transfer receipt or correct the payment reference."
+                    style={{ width:'100%', boxSizing:'border-box', resize:'vertical' }} />
+                  <div style={{ fontSize:11, color:C.muted, textAlign:'right', marginTop:5 }}>
+                    {groupCorrectionReason.length}/500 characters
+                  </div>
+                  <div style={{ display:'flex', justifyContent:'flex-end', flexWrap:'wrap', gap:9, marginTop:12 }}>
+                    <button type="button" className={styles.btnOutline} disabled={!!busyId}
+                      onClick={() => { setGroupCorrectionOpen(false); setGroupCorrectionReason(''); setGroupProofError('') }}>
+                      Cancel
+                    </button>
+                    <button type="button" className={styles.btnPrimary}
+                      disabled={!!busyId || !groupCorrectionReason.trim() || groupCorrectionReason.trim().length > 500}
+                      onClick={requestGroupPaymentCorrection}>
+                      {busyId ? 'Sending...' : 'Send Correction Request'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>}
+            {groupProofError && <div role="alert" style={{ color:'#DC2626', fontSize:12, marginTop:10 }}>{groupProofError}</div>}
+          </div>
+        </div>
+      </div>
+    })()}
     {creating && modal(editingExpenseId ? 'Edit Group Expense' : 'Create Group Expense', editingExpenseId ? updateExpense : createExpense, resetForm)}
     {groupModal && modal(editingGroupId ? 'Edit Saved Group' : 'Create Saved Group', saveGroup,
       () => { setGroupModal(false); setEditingGroupId(null); setGroupName(''); setPlayers([]) })}
   </div>
+}
+
+
+// Coaching payments are independent of current spending until the player marks them paid.
+// SQL migration: ShuttleTrack_Coaching_Fees_Upcoming_Payments.sql
+function CoachingFeesPanel({ userId, onPaymentRecorded, upcomingExpenses = [], onOpenExpense, onMarkExpensePaid, paymentBusyId }) {
+  const [coaches, setCoaches] = useState([])
+  const [plans, setPlans] = useState([])
+  const [payments, setPayments] = useState([])
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [editingCoach, setEditingCoach] = useState(null)
+  const [feeForm, setFeeForm] = useState({ billing_type: 'monthly', amount: '', monthly_due_day: '1', active: true, reminder_days: '3' })
+  const [payingItem, setPayingItem] = useState(null)
+  const [paymentMethod, setPaymentMethod] = useState('Cash')
+  const [paymentNote, setPaymentNote] = useState('')
+  const [paymentReceipt, setPaymentReceipt] = useState(null)
+  const [historyDetail, setHistoryDetail] = useState(null)
+  const [historyReceipt, setHistoryReceipt] = useState(null)
+  const [correctionForm, setCorrectionForm] = useState({ amount: '', payment_method: 'Cash', payment_note: '' })
+  const [showHistory, setShowHistory] = useState(false)
+  const [saving, setSaving] = useState(false)
+
+  const reload = useCallback(async () => {
+    if (!userId) return
+    setBusy(true)
+    setError('')
+    try {
+      const relationships = await supabase.from('coach_player_relationships')
+        .select('coach_user_id,status').eq('player_user_id', userId).eq('status', 'accepted')
+      if (relationships.error) throw relationships.error
+      const ids = [...new Set((relationships.data || []).map(r => r.coach_user_id).filter(Boolean))]
+      let names = []
+      if (ids.length) {
+        const lookup = await supabase.from('coach_profiles').select('user_id,display_name').in('user_id', ids)
+        if (lookup.error) console.warn('Coach name lookup:', lookup.error)
+        else names = lookup.data || []
+      }
+      const nameMap = new Map(names.map(c => [c.user_id, c.display_name]))
+      setCoaches(ids.map(id => ({ id, name: nameMap.get(id) || 'My coach' })))
+      if (!ids.length) {
+        setPlans([])
+        setPayments([])
+        return
+      }
+      const sync = await supabase.rpc('sync_coaching_fee_payments')
+      if (sync.error) throw sync.error
+      const [plansResult, paymentsResult] = await Promise.all([
+        supabase.from('coaching_fee_plans').select('*').eq('player_user_id', userId),
+        supabase.from('coaching_fee_payments').select('*').eq('player_user_id', userId)
+          .order('due_date', { ascending: true }).limit(200),
+      ])
+      if (plansResult.error) throw plansResult.error
+      if (paymentsResult.error) throw paymentsResult.error
+      setPlans(plansResult.data || [])
+      setPayments(paymentsResult.data || [])
+    } catch (e) {
+      console.error('Coaching fees:', e)
+      setError(e?.message || 'Unable to load coaching fees. Run the coaching fee SQL migration first.')
+    } finally { setBusy(false) }
+  }, [userId])
+  useEffect(() => { reload() }, [reload])
+  useEffect(() => {
+    if (!historyDetail) return
+    setCorrectionForm({
+      amount: String(historyDetail.amount ?? ''),
+      payment_method: historyDetail.payment_method || 'Cash',
+      payment_note: historyDetail.payment_note || '',
+    })
+  }, [historyDetail])
+
+  const openSettings = coach => {
+    const managedPlan = plans.find(p => p.coach_user_id === coach.id)
+    if (managedPlan?.managed_by_coach) { setError('Your coach manages this monthly fee. Please ask the coach to update it.'); return }
+    const existing = plans.find(p => p.coach_user_id === coach.id)
+    setFeeForm({
+      billing_type: existing?.billing_type || 'monthly',
+      amount: existing?.amount == null ? '' : String(existing.amount),
+      monthly_due_day: String(existing?.monthly_due_day || 1),
+      active: existing?.active !== false,
+      reminder_days: String(existing?.reminder_days ?? 3),
+    })
+    setEditingCoach(coach)
+    setError('')
+  }
+  const saveSettings = async () => {
+    const amount = Number(feeForm.amount)
+    if (!Number.isFinite(amount) || amount <= 0 || Math.round(amount * 100) !== amount * 100) {
+      setError('Enter a valid coaching fee with up to two decimal places.'); return
+    }
+    if (feeForm.billing_type === 'monthly' && !(Number(feeForm.monthly_due_day) >= 1 && Number(feeForm.monthly_due_day) <= 31)) {
+      setError('Choose a monthly due day between 1 and 31.'); return
+    }
+    setSaving(true); setError('')
+    const { error: saveError } = await supabase.rpc('save_my_coaching_fee_plan', {
+      p_coach_user_id: editingCoach.id,
+      p_coach_name: editingCoach.name,
+      p_billing_type: feeForm.billing_type,
+      p_amount: amount,
+      p_monthly_due_day: feeForm.billing_type === 'monthly' ? Number(feeForm.monthly_due_day) : null,
+      p_active: feeForm.active,
+    })
+    if (!saveError) {
+      const { error: reminderError } = await supabase.rpc('set_my_coaching_fee_reminder_days', {
+        p_coach_user_id: editingCoach.id,
+        p_reminder_days: Number(feeForm.reminder_days),
+      })
+      if (reminderError) {
+        setSaving(false)
+        setError(reminderError.message || 'Coaching fee saved, but the reminder preference could not be saved.')
+        return
+      }
+    }
+    setSaving(false)
+    if (saveError) { setError(saveError.message); return }
+    setEditingCoach(null)
+    await reload()
+  }
+  const markPaid = item => {
+    setPayingItem(item)
+    setPaymentMethod('Cash')
+    setPaymentNote('')
+    setPaymentReceipt(null)
+    setError('')
+  }
+  const confirmPaid = async () => {
+    if (!payingItem || saving) return
+    setSaving(true); setError('')
+    const { error: paymentError } = await supabase.rpc('mark_my_coaching_fee_paid_details', {
+      p_payment_id: payingItem.id,
+      p_payment_method: paymentMethod,
+      p_payment_note: paymentNote.trim() || null,
+    })
+    setSaving(false)
+    if (paymentError) { setError(paymentError.message || 'Unable to record the payment.'); return }
+    // Payment is recorded first. A receipt is optional; a Storage failure must not undo the paid status.
+    if (paymentReceipt) {
+      try {
+        const path = await uploadPaymentReceipt(userId, 'coaching', payingItem.id, paymentReceipt)
+        const { error: attachError } = await supabase.rpc('save_my_coaching_payment_receipt', {
+          p_payment_id: payingItem.id, p_receipt_path: path,
+          p_receipt_name: paymentReceipt.name, p_receipt_type: paymentReceipt.type,
+        })
+        if (attachError) {
+          await supabase.storage.from(RECEIPT_BUCKET).remove([path])
+          throw attachError
+        }
+      } catch (receiptError) {
+        window.alert(`Payment recorded, but the receipt could not be attached: ${receiptError.message}. You can upload it later from Payment History.`)
+      }
+    }
+    setPayingItem(null)
+    setPaymentReceipt(null)
+    await reload()
+    await onPaymentRecorded?.()
+  }
+  const attachHistoryReceipt = async () => {
+    if (!historyDetail?.id || !historyReceipt || saving) return
+    setSaving(true); setError('')
+    try {
+      const path = await uploadPaymentReceipt(userId, 'coaching', historyDetail.id, historyReceipt)
+      const { error: updateError } = await supabase.rpc('save_my_coaching_payment_receipt', {
+        p_payment_id: historyDetail.id, p_receipt_path: path,
+        p_receipt_name: historyReceipt.name, p_receipt_type: historyReceipt.type,
+      })
+      if (updateError) {
+        await supabase.storage.from(RECEIPT_BUCKET).remove([path])
+        throw updateError
+      }
+      setHistoryDetail(prev => ({ ...prev, receipt_path: path, receipt_name: historyReceipt.name, receipt_type: historyReceipt.type }))
+      setHistoryReceipt(null)
+      await reload()
+    } catch (receiptError) { setError(receiptError.message || 'Could not save receipt.') }
+    finally { setSaving(false) }
+  }
+  const submitPaymentCorrection = async () => {
+    if (!historyDetail || historyDetail.verification_status !== 'correction_requested' || saving) return
+    const amount = Number(correctionForm.amount)
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 1000000 || Math.round(amount * 100) !== amount * 100) {
+      setError('Enter a valid payment amount in RM (up to two decimal places).')
+      return
+    }
+    if (!['Cash','DuitNow','Bank Transfer','E-wallet','Other'].includes(correctionForm.payment_method)) {
+      setError('Choose a valid payment method.')
+      return
+    }
+    if (correctionForm.payment_note.length > 500) {
+      setError('Payment note must not exceed 500 characters.')
+      return
+    }
+    setSaving(true)
+    setError('')
+    try {
+      // Upload proof before submitting, so the coach sees the revised details and file together.
+      if (historyReceipt) {
+        const path = await uploadPaymentReceipt(userId, 'coaching', historyDetail.id, historyReceipt)
+        const { error: receiptError } = await supabase.rpc('save_my_coaching_payment_receipt', {
+          p_payment_id: historyDetail.id,
+          p_receipt_path: path,
+          p_receipt_name: historyReceipt.name,
+          p_receipt_type: historyReceipt.type,
+        })
+        if (receiptError) {
+          await supabase.storage.from(RECEIPT_BUCKET).remove([path])
+          throw receiptError
+        }
+      }
+      const { error: correctionError } = await supabase.rpc('resubmit_my_coaching_payment_correction', {
+        p_payment_id: historyDetail.id,
+        p_amount: amount,
+        p_payment_method: correctionForm.payment_method,
+        p_payment_note: correctionForm.payment_note,
+      })
+      if (correctionError) throw correctionError
+      setHistoryReceipt(null)
+      setHistoryDetail(null)
+      await reload()
+      await onPaymentRecorded?.()
+    } catch (e) {
+      setError(e?.message || 'Unable to resubmit the corrected payment.')
+    } finally { setSaving(false) }
+  }
+  if (!userId) return null
+  const names = new Map([...coaches.map(c => [c.id, c.name]), ...plans.map(p => [p.coach_user_id, p.coach_name])])
+  const todayIso = getTodayISO()
+  const currentBillingMonth = todayIso.slice(0, 7)
+  // Monthly coaching charges are shown only from the first day of their billing month.
+  // Older unpaid months stay visible as outstanding; future months are hidden.
+  // Per-session fees keep their existing behavior because they belong to scheduled sessions.
+  const unpaid = payments
+    .filter(p => p.status !== 'paid')
+    .filter(p => p.period_key?.startsWith('session:') ||
+      (p.period_key && p.period_key <= currentBillingMonth))
+    .sort((a, b) => a.due_date.localeCompare(b.due_date))
+  const paidHistory = payments.filter(p => p.status === 'paid').sort((a,b) => String(b.paid_at).localeCompare(String(a.paid_at)))
+  const upcomingTotal = unpaid.reduce((total,p) => total + Number(p.amount || 0), 0)
+    + upcomingExpenses.reduce((total, p) => total + Number(p.amount || 0), 0)
+  return <>
+    {coaches.length > 0 && <>
+    <div className={styles.card} id="coaching-fees">
+    <div style={{ display:'flex', justifyContent:'space-between', gap:12, alignItems:'flex-start', flexWrap:'wrap' }}>
+      <div>
+        <div className={styles.cardTitle} style={{ marginBottom: 4 }}>Coaching Fees</div>
+        <div style={{ color:C.muted, fontSize:12 }}>Manage fees and payment records for your coach.</div>
+      </div>
+    </div>
+    {!!error && <div role="alert" style={{ marginTop:12, padding:10, color:'#B91C1C', background:'#FEF2F2', borderRadius:8, fontSize:12 }}>{error}</div>}
+    {busy && <div style={{ padding:'12px 0', color:C.muted, fontSize:12 }}>Refreshing coaching payments...</div>}
+    <div style={{ display:'flex', gap:9, flexWrap:'wrap', margin:'14px 0' }}>
+      {coaches.map(coach => {
+        const plan = plans.find(p => p.coach_user_id === coach.id)
+        return <div key={coach.id} style={{ border:`1px solid ${C.line}`, borderRadius:12, padding:'10px 12px', flex:'1 1 230px', minWidth:0 }}>
+          <div style={{ fontSize:13, fontWeight:700, color:C.text }}>{coach.name}</div>
+          <div style={{ color:C.muted, fontSize:12, margin:'5px 0 10px' }}>
+            {plan ? `${formatRM(plan.amount)} / ${plan.billing_type === 'monthly' ? 'month' : 'session'} · ${plan.active ? 'Active' : 'Paused'}` : 'No fee set yet'}
+          </div>
+          <button type="button" className={styles.btnOutline} disabled={plan?.managed_by_coach === true} onClick={() => openSettings(coach)} style={{ fontSize:12 }}>
+            {plan?.managed_by_coach ? 'Managed by Coach' : plan ? 'Edit Coaching Fee' : 'Set Coaching Fee'}
+          </button>
+        </div>
+      })}
+    </div>
+    <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', margin:'14px 0 5px', gap:10 }}>
+      <strong style={{ fontSize:13, color:C.text }}>Coaching Payment History ({paidHistory.length})</strong>
+      <button type="button" className={styles.btnOutline} style={{ fontSize:11, padding:'6px 10px' }}
+        onClick={() => setShowHistory(value => !value)}>{showHistory ? 'Hide History' : 'View History'}</button>
+    </div>
+    {showHistory && (paidHistory.length ? paidHistory.map(item => (
+      <div key={item.id} style={{ borderTop:`1px solid ${C.line}`, display:'flex', justifyContent:'space-between', flexWrap:'wrap', gap:10, padding:'10px 0' }}>
+        <div style={{ fontSize:12, color:C.text }}>
+          <strong>{names.get(item.coach_user_id) || 'Coach'}</strong>
+          <div style={{ color:C.muted, marginTop:3 }}>Due {item.due_date} · Paid {item.paid_at ? new Date(item.paid_at).toLocaleDateString('en-MY') : 'Date unknown'}</div>
+          {(item.payment_method || item.payment_note) && <div style={{ color:C.muted, marginTop:3, overflowWrap:'anywhere' }}>
+            {[item.payment_method, item.payment_note].filter(Boolean).join(' · ')}
+          </div>}
+        </div>
+        <div style={{ textAlign:'right', fontSize:12 }}>
+          <strong style={{ color: item.verification_status === 'confirmed' ? '#15803D' : '#B45309' }}>{item.verification_status === 'confirmed' ? 'Confirmed' : item.verification_status === 'correction_requested' ? 'Correction requested' : 'Awaiting coach review'} · {formatRM(item.amount)}</strong>
+          <div style={{ marginTop:6 }}><button type="button" className={styles.btnOutline}
+            onClick={() => { setHistoryDetail(item); setHistoryReceipt(null); setError('') }}
+            style={{ fontSize:11, padding:'6px 10px' }}>View Details{item.receipt_path ? ' / Receipt' : ''}</button></div>
+        </div>
+      </div>
+    )) : <div style={{ color:C.muted, fontSize:12 }}>No completed coaching payments yet.</div>)}
+    </div>
+    </>}
+    {(unpaid.length > 0 || upcomingExpenses.length > 0) && <div className={styles.card} id="upcoming-payments">
+      <div style={{ display:'flex', justifyContent:'space-between', gap:12, alignItems:'flex-start', flexWrap:'wrap' }}>
+        <div>
+          <div className={styles.cardTitle} style={{ marginBottom:4 }}>Upcoming Payments</div>
+          <div style={{ color:C.muted, fontSize:12 }}>Track unpaid payments until marked paid.</div>
+        </div>
+        <div style={{ textAlign:'right' }}>
+          <div style={{ color:C.muted, fontSize:11, fontWeight:700 }}>OUTSTANDING</div>
+          <strong style={{ fontSize:20, color:C.text }}>{formatRM(upcomingTotal)}</strong>
+          <div style={{ fontSize:10, color:C.muted }}>Not included in spending</div>
+        </div>
+      </div>
+    <div style={{ fontSize:13, fontWeight:800, marginBottom:8, color:C.text }}>Payments ({unpaid.length + upcomingExpenses.length})</div>
+    {upcomingExpenses.slice(0, 15).map(item => (
+      <div key={`future-expense-${item.id}`}
+        role="button" tabIndex={0} aria-label={`Edit ${item.desc}`}
+        onClick={() => onOpenExpense?.(item)}
+        onKeyDown={event => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            onOpenExpense?.(item)
+          }
+        }}
+        style={{ display:'flex', justifyContent:'space-between', alignItems:'center', flexWrap:'wrap', gap:10, borderTop:`1px solid ${C.line}`, padding:'12px 0', cursor:'pointer', borderRadius:8 }}>
+        <div style={{ minWidth:130, flex:'1 1 170px' }}>
+          <div style={{ fontWeight:700, color:C.text, fontSize:13 }}>{item.desc}</div>
+          <div style={{ color:C.muted, fontSize:11, marginTop:3 }}>Due {item.dueDate || item.isoDate} · {item.category}</div>
+        </div>
+        <span style={{ color:item.isoDate < todayIso ? '#B45309' : '#2563EB', background:item.isoDate < todayIso ? '#FEF3C7' : '#EFF6FF', borderRadius:999, fontSize:11, fontWeight:700, padding:'4px 9px' }}>
+          {item.isoDate < todayIso ? 'Overdue' : item.isoDate === todayIso ? 'Due today' : 'Upcoming'}
+        </span>
+        <strong style={{ color:C.text, fontSize:13 }}>{formatRM(item.amount)}</strong>
+        {item.source === 'personal' && <button type="button" className={styles.btnPrimary} disabled={paymentBusyId === item.id} onClick={event => { event.stopPropagation(); onMarkExpensePaid?.(item) }} style={{ fontSize:12 }}>
+          {paymentBusyId === item.id ? 'Saving...' : 'Mark as Paid'}
+        </button>}
+      </div>
+    ))}
+    {upcomingExpenses.length > 15 && <div style={{ color:C.muted, fontSize:11 }}>Showing the earliest 15 scheduled expenses.</div>}
+    {unpaid.slice(0, 15).map(item => {
+      const overdue = item.due_date < todayIso
+      return <div key={item.id} style={{ display:'flex', justifyContent:'space-between', alignItems:'center', flexWrap:'wrap', gap:10, borderTop:`1px solid ${C.line}`, padding:'12px 0' }}>
+        <div style={{ minWidth:130, flex:'1 1 170px' }}>
+          <div style={{ fontWeight:700, color:C.text, fontSize:13 }}>{names.get(item.coach_user_id) || 'Coaching fee'}</div>
+          <div style={{ color:C.muted, fontSize:11, marginTop:3 }}>Due {item.due_date} · {item.period_key.startsWith('session:') ? 'Session' : 'Monthly'}</div>
+        </div>
+        <span style={{ color:overdue ? '#B45309' : '#2563EB', background:overdue ? '#FEF3C7' : '#EFF6FF', borderRadius:999, fontSize:11, fontWeight:700, padding:'4px 9px' }}>
+          {overdue ? 'Overdue' : item.due_date === todayIso ? 'Due today' : 'Upcoming'}
+        </span>
+        <strong style={{ color:C.text, fontSize:13 }}>{formatRM(item.amount)}</strong>
+        <button type="button" className={styles.btnPrimary} disabled={saving} onClick={() => markPaid(item)} style={{ fontSize:12 }}>Mark as Paid</button>
+      </div>
+    })}
+    {unpaid.length > 15 && <div style={{ color:C.muted, fontSize:11 }}>Showing the earliest 15 payments.</div>}
+      <div style={{ color:C.muted, fontSize:11, lineHeight:1.5, marginTop:10 }}>
+        Unpaid payments stay here until paid. Paid amounts appear in Expense Log.
+      </div>
+    </div>}
+    {editingCoach && <div className={styles.modalOverlay} onClick={e => { if (e.target === e.currentTarget && !saving) setEditingCoach(null) }}>
+      <div className={styles.modal} role="dialog" aria-modal="true" aria-label="Set coaching fee" style={{ width:'min(94vw,460px)' }}>
+        <div className={styles.modalHead}>
+          <div className={styles.modalTitle}>Coaching Fee — {editingCoach.name}</div>
+          <button type="button" className={styles.modalClose} onClick={() => setEditingCoach(null)} aria-label="Close">✕</button>
+        </div>
+        <div className={styles.formRow}><label className={styles.formLabel}>Billing frequency</label>
+          <select className={styles.formSelect} value={feeForm.billing_type} onChange={e => setFeeForm(f => ({...f,billing_type:e.target.value}))}>
+            <option value="monthly">Every month</option><option value="session">Every coaching session</option>
+          </select>
+        </div>
+        <div className={styles.formRow}><label className={styles.formLabel}>Amount (RM)</label>
+          <input className={styles.formInput} type="number" min="0.01" step="0.01" value={feeForm.amount} onChange={e => setFeeForm(f => ({...f,amount:e.target.value}))} />
+        </div>
+        {feeForm.billing_type === 'monthly' && <div className={styles.formRow}><label className={styles.formLabel}>Payment day of month</label>
+          <input className={styles.formInput} type="number" min="1" max="31" value={feeForm.monthly_due_day} onChange={e => setFeeForm(f => ({...f,monthly_due_day:e.target.value}))} />
+          <div style={{ fontSize:11, color:C.muted, marginTop:4 }}>For short months, the due date is the last day of that month.</div>
+        </div>}
+        <div className={styles.formRow}>
+          <label className={styles.formLabel}>Payment reminder</label>
+          <select className={styles.formSelect} value={feeForm.reminder_days} onChange={e => setFeeForm(f => ({...f, reminder_days:e.target.value}))}>
+            <option value="0">On due date only</option>
+            <option value="1">1 day before</option>
+            <option value="3">3 days before</option>
+            <option value="7">7 days before</option>
+          </select>
+          <div style={{ fontSize:11, color:C.muted, marginTop:4 }}>Reminders stop for charges marked paid; monthly charges do not notify before the billing month begins.</div>
+        </div>
+        <label style={{ display:'flex', alignItems:'center', gap:9, fontSize:12, color:C.text, margin:'12px 0' }}>
+          <input type="checkbox" checked={feeForm.active} onChange={e => setFeeForm(f => ({...f, active:e.target.checked}))} /> Active plan (turn off to pause new charges and reminders)
+        </label>
+        {error && <p style={{ color:'#B91C1C', fontSize:12 }}>{error}</p>}
+        <div style={{ display:'flex', justifyContent:'flex-end', gap:8 }}>
+          <button type="button" className={styles.btnOutline} onClick={() => setEditingCoach(null)}>Cancel</button>
+          <button type="button" className={styles.btnPrimary} disabled={saving} onClick={saveSettings}>{saving ? 'Saving...' : 'Save Coaching Fee'}</button>
+        </div>
+      </div>
+    </div>}
+    {payingItem && <div className={styles.modalOverlay} onClick={e => { if (e.target === e.currentTarget && !saving) setPayingItem(null) }}>
+      <div className={styles.modal} role="dialog" aria-modal="true" aria-label="Record coaching payment" style={{ width:'min(94vw,460px)' }}>
+        <div className={styles.modalHead}>
+          <div className={styles.modalTitle}>Record Coaching Payment</div>
+          <button type="button" className={styles.modalClose} disabled={saving} onClick={() => setPayingItem(null)} aria-label="Close">✕</button>
+        </div>
+        <p style={{ color:C.muted, fontSize:12, margin:'0 0 12px' }}>
+          {formatRM(payingItem.amount)} · Due {payingItem.due_date}. This records your payment and submits it for coach review; it does not transfer money.
+        </p>
+        <div className={styles.formRow}><label className={styles.formLabel}>Payment method</label>
+          <select className={styles.formSelect} value={paymentMethod} onChange={e => setPaymentMethod(e.target.value)}>
+            <option>Cash</option><option>DuitNow</option><option>Bank Transfer</option><option>E-wallet</option><option>Other</option>
+          </select>
+        </div>
+        <div className={styles.formRow}><label className={styles.formLabel}>Payment note (optional)</label>
+          <textarea className={styles.formInput} rows={3} maxLength={500} placeholder="Reference number or notes" value={paymentNote} onChange={e => setPaymentNote(e.target.value)} />
+        </div>
+        <div className={styles.formRow}>
+          <label className={styles.formLabel}>Payment proof / receipt (optional)</label>
+          <input className={styles.formInput} type="file" accept="image/jpeg,image/png,image/webp,application/pdf"
+            onChange={e => setPaymentReceipt(e.target.files?.[0] || null)} />
+          <div style={{ color:C.muted, fontSize:11, marginTop:4 }}>JPG, PNG, WebP or PDF · Up to 5 MB · Private to your account</div>
+        </div>
+        {error && <div role="alert" style={{ color:'#B91C1C', fontSize:12, marginBottom:10 }}>{error}</div>}
+        <div style={{ display:'flex', gap:8, justifyContent:'flex-end' }}>
+          <button type="button" className={styles.btnOutline} disabled={saving} onClick={() => setPayingItem(null)}>Cancel</button>
+          <button type="button" className={styles.btnPrimary} disabled={saving} onClick={confirmPaid}>{saving ? 'Saving...' : 'Confirm Paid'}</button>
+        </div>
+      </div>
+    </div>}
+    {historyDetail && <div className={styles.modalOverlay} onClick={e => { if (e.target === e.currentTarget && !saving) setHistoryDetail(null) }}>
+      <div className={styles.modal} role="dialog" aria-modal="true" aria-label="Coaching payment details" style={{ width:'min(94vw,620px)', maxWidth:'620px', maxHeight:'90vh', overflowY:'auto' }}>
+        <div className={styles.modalHead}>
+          <div className={styles.modalTitle}>Coaching Payment Details</div>
+          <button type="button" className={styles.modalClose} disabled={saving} onClick={() => setHistoryDetail(null)}>✕</button>
+        </div>
+        <div style={{ fontSize:13, lineHeight:1.9, color:C.text }}>
+          <div><strong>Coach:</strong> {names.get(historyDetail.coach_user_id) || 'Coach'}</div>
+          <div><strong>Amount:</strong> {formatRM(historyDetail.amount)}</div>
+          <div><strong>Due:</strong> {historyDetail.due_date}</div>
+          <div><strong>Paid:</strong> {historyDetail.paid_at ? new Date(historyDetail.paid_at).toLocaleString('en-MY') : 'Unknown'}</div>
+          <div><strong>Method:</strong> {historyDetail.payment_method || 'Not specified'}</div>
+          <div><strong>Coach verification:</strong> {historyDetail.verification_status === 'confirmed' ? 'Confirmed by coach' : historyDetail.verification_status === 'correction_requested' ? 'Correction requested' : 'Awaiting coach confirmation'}</div>
+          {historyDetail.verification_note && <div><strong>Coach note:</strong> {historyDetail.verification_note}</div>}
+          {historyDetail.verified_at && <div><strong>Confirmed at:</strong> {new Date(historyDetail.verified_at).toLocaleString('en-MY')}</div>}
+          {historyDetail.payment_note && <div style={{ overflowWrap:'anywhere' }}><strong>Note:</strong> {historyDetail.payment_note}</div>}
+        </div>
+        {historyDetail.verification_status === 'correction_requested' && <div style={{ marginTop:14, paddingTop:14, borderTop:`1px solid ${C.line}` }}>
+          <div style={{ fontWeight:700, fontSize:13, marginBottom:8 }}>Edit payment before resubmitting</div>
+          <div style={{ fontSize:12, color:C.muted, marginBottom:10 }}>Update the details requested by your coach. Changes are sent for a new review.</div>
+          <div className={styles.formRow}>
+            <label className={styles.formLabel}>Corrected amount (RM)</label>
+            <input className={styles.formInput} type="number" min="0.01" max="1000000" step="0.01"
+              value={correctionForm.amount} disabled={saving}
+              onChange={e => setCorrectionForm(prev => ({ ...prev, amount: e.target.value }))} />
+          </div>
+          <div className={styles.formRow}>
+            <label className={styles.formLabel}>Payment method</label>
+            <select className={styles.formSelect} value={correctionForm.payment_method} disabled={saving}
+              onChange={e => setCorrectionForm(prev => ({ ...prev, payment_method: e.target.value }))}>
+              <option>Cash</option><option>DuitNow</option><option>Bank Transfer</option><option>E-wallet</option><option>Other</option>
+            </select>
+          </div>
+          <div className={styles.formRow}>
+            <label className={styles.formLabel}>Payment note (optional)</label>
+            <textarea className={styles.formInput} rows={2} maxLength={500} value={correctionForm.payment_note}
+              disabled={saving} onChange={e => setCorrectionForm(prev => ({ ...prev, payment_note: e.target.value }))} />
+          </div>
+        </div>}
+        <div style={{ marginTop:14, borderTop:`1px solid ${C.line}`, paddingTop:14 }}>
+          <div style={{ fontWeight:700, marginBottom:8, fontSize:13 }}>Payment proof / receipt</div>
+          {historyDetail.receipt_path ? <button type="button" className={styles.btnOutline}
+            onClick={async () => { try { await viewPaymentReceipt(historyDetail.receipt_path) } catch (e) { setError(e.message) } }}>
+            View {historyDetail.receipt_type === 'application/pdf' ? 'PDF' : 'Image'} Receipt
+          </button> : <div style={{ color:C.muted, fontSize:12, marginBottom:10 }}>No receipt uploaded yet.</div>}
+          {historyDetail.verification_status !== 'confirmed' && <div className={styles.formRow} style={{ marginTop:12 }}>
+            <label className={styles.formLabel}>{historyDetail.receipt_path ? 'Replace receipt' : 'Add receipt'}</label>
+            <input className={styles.formInput} type="file" accept="image/jpeg,image/png,image/webp,application/pdf"
+              onChange={e => setHistoryReceipt(e.target.files?.[0] || null)} />
+          </div>}
+          {historyReceipt && historyDetail.verification_status === 'pending' && <button type="button" className={styles.btnPrimary} disabled={saving} onClick={attachHistoryReceipt}>
+            {saving ? 'Uploading...' : 'Save Receipt'}
+          </button>}
+          {historyDetail.verification_status === 'correction_requested' &&
+            <button type="button" className={styles.btnPrimary} disabled={saving} style={{ marginTop:10 }} onClick={submitPaymentCorrection}>
+              {saving ? 'Resubmitting...' : 'Save Changes & Resubmit for Coach Review'}
+            </button>}
+          <div style={{ marginTop:8, fontSize:11, color:C.muted }}>Private · Images or PDF · Maximum 5 MB</div>
+        </div>
+        {error && <p role="alert" style={{ fontSize:12, color:'#B91C1C' }}>{error}</p>}
+      </div>
+    </div>}
+  </>
 }
 
 // Only group-expense events are shown alongside local budget alerts on the Expenses page.
@@ -1164,21 +2195,37 @@ const GROUP_EXPENSE_NOTIFICATION_TYPES = [
   'group_expense_declined',
   'group_expense_sent',
   'group_expense_confirmed',
+  'coaching_fee_upcoming',
+  'coaching_fee_due',
+  'coaching_fee_overdue',
 ]
 
 export default function Expenses() {
   const [expenses, setExpenses] = useState([])
+  const [currentDateISO, setCurrentDateISO] = useState(getTodayISO)
+  useEffect(() => {
+    const checkDate = () => setCurrentDateISO(getTodayISO())
+    const timer = window.setInterval(checkDate, 60000)
+    window.addEventListener('focus', checkDate)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', checkDate)
+    }
+  }, [])
   const [expenseTab, setExpenseTab] = useState(() => {
     const params = new URLSearchParams(window.location.search)
     return params.get('tab') === 'group' ? 'group' : 'personal'
   })
   const [currentUserId, setCurrentUserId] = useState(null)
+  const [savedExpenseCategories, setSavedExpenseCategories] = useState([])
   const [selectedMonth, setSelectedMonth] = useState(currentMonthKey)
   const [loading, setLoading] = useState(true)
   const showLoader = useLoadingDelay(loading, 350)
   const [showAddExpense, setShowAddExpense] = useState(false)
   const [editingExpense, setEditingExpense] = useState(null)
   const [expenseForm, setExpenseForm] = useState(createEmptyExpenseForm)
+  const [expenseReceipt, setExpenseReceipt] = useState(null)
+  const [payingExpenseId, setPayingExpenseId] = useState(null)
   const [monthlyBudget, setMonthlyBudget] = useState(0)
   const [hasMonthlyBudget, setHasMonthlyBudget] = useState(false)
   const [showBudgetModal, setShowBudgetModal] = useState(false)
@@ -1191,6 +2238,49 @@ export default function Expenses() {
   const [readExpenseNotificationKeys, setReadExpenseNotificationKeys] = useState([])
   const [clearedExpenseNotificationKeys, setClearedExpenseNotificationKeys] = useState([])
 
+  const loadSavedExpenseCategories = useCallback(async () => {
+    if (!currentUserId) {
+      setSavedExpenseCategories([])
+      return
+    }
+    const { data, error } = await supabase.from('expense_custom_categories')
+      .select('id,name').eq('user_id', currentUserId).order('name', { ascending: true })
+    if (error) {
+      console.warn('Custom categories load failed. Run the categories SQL migration:', error)
+      return
+    }
+    setSavedExpenseCategories(data || [])
+  }, [currentUserId])
+  useEffect(() => { loadSavedExpenseCategories() }, [loadSavedExpenseCategories])
+
+  const saveExpenseCategory = async rawName => {
+    const name = String(rawName || '').trim().replace(/\s+/g, ' ')
+    if (!name || name.length > 60) throw new Error('Enter a category name up to 60 characters.')
+    if (PERSONAL_EXPENSE_CATEGORIES.some(value => value.toLowerCase() === name.toLowerCase())) {
+      throw new Error('This category already exists in the standard list.')
+    }
+    const { data: authData } = await supabase.auth.getUser()
+    const uid = authData?.user?.id
+    if (!uid) throw new Error('Please sign in to save a category.')
+    const existing = savedExpenseCategories.find(item => item.name.toLowerCase() === name.toLowerCase())
+    if (existing) return existing.name
+    const { error } = await supabase.from('expense_custom_categories').insert({ user_id: uid, name })
+    if (error) throw error
+    const { data, error: reloadError } = await supabase.from('expense_custom_categories')
+      .select('id,name').eq('user_id', uid).order('name', { ascending: true })
+    if (!reloadError) setSavedExpenseCategories(data || [])
+    return name
+  }
+  const removeExpenseCategory = async item => {
+    const { data: authData } = await supabase.auth.getUser()
+    const uid = authData?.user?.id
+    if (!uid) throw new Error('Please sign in to remove a category.')
+    const { error } = await supabase.from('expense_custom_categories')
+      .delete().eq('id', item.id).eq('user_id', uid)
+    if (error) throw error
+    setSavedExpenseCategories(previous => previous.filter(category => category.id !== item.id))
+  }
+
   const fetchExpenses = useCallback(async () => {
     setLoading(true)
     const { data: userData } = await supabase.auth.getUser()
@@ -1200,6 +2290,10 @@ export default function Expenses() {
       return
     }
     setCurrentUserId(user.id)
+    // Materialize any outstanding recurring monthly charges before reading expenses.
+    // SQL uses a unique index and UPSERT prevention, so refreshes cannot duplicate rows.
+    const { error: recurringError } = await supabase.rpc('generate_my_recurring_expenses')
+    if (recurringError) console.warn('Recurring expenses could not be generated:', recurringError.message)
     // Personal spending includes each accepted group share ONCE. Group shares
     // are read-only projections; they are NOT inserted into public.expenses.
     const [normalResult, groupResult] = await Promise.all([
@@ -1209,12 +2303,23 @@ export default function Expenses() {
     if (normalResult.error) console.error('Personal expense fetch:', normalResult.error)
     if (groupResult.error) console.error('Group share fetch:', groupResult.error)
     const formatted = (normalResult.data || []).map(item => {
-      const { dateStr, monthKey } = isoToDisplay(item.date)
-      const cat = categoryInfo[item.category] || categoryInfo.Other
+      const paymentStatus = item.payment_status === 'unpaid' ? 'unpaid' : 'paid'
+      // The expense date is the planned due date; paid_at records when it was paid.
+      // Legacy paid rows may not have paid_at, so preserve their historical date.
+      const spentDate = paymentStatus === 'paid' && item.paid_at
+        ? getLocalDateISO(item.paid_at) : item.date
+      const { dateStr, monthKey } = isoToDisplay(spentDate)
+      const descriptionText = String(item.description || '')
+      const coachServiceType = descriptionText.startsWith('Coach service · ') ? descriptionText.split(' · ')[1] : null
+      const actualCategory = descriptionText.startsWith('Coaching fee · ') ? 'Coaching Fees' : (coachServiceType && categoryInfo[coachServiceType] ? coachServiceType : item.category)
+      const cat = categoryInfo[actualCategory] || categoryInfo.Other
       return {
-        id: item.id, isoDate: item.date, month: monthKey, date: dateStr,
-        category: item.category, desc: item.description || 'No description',
+        id: item.id, isoDate: paymentStatus === 'paid' ? spentDate : item.date,
+        dueDate: item.date, paid_at: item.paid_at, payment_status: paymentStatus,
+        month: monthKey, date: dateStr,
+        category: actualCategory, desc: item.description || 'No description',
         amount: Number(item.amount), color: cat.badge, source: 'personal',
+        receipt_path: item.receipt_path || null,
       }
     })
     for (const group of (groupResult.data || [])) {
@@ -1331,7 +2436,29 @@ export default function Expenses() {
     setSelectedMonth(`${selectedMonthName} ${Number(year)}`)
   }
 
-  const filteredExpenses = expenses
+  // Payment status, not the calendar date, determines whether a personal
+  // expense belongs in the log. Group shares follow their existing flow.
+  const recordedExpenses = expenses.filter(e =>
+    e.source === 'personal' ? e.payment_status === 'paid'
+      : e.isoDate <= currentDateISO
+  )
+  const upcomingExpenseItems = expenses
+    .filter(e => e.source === 'personal' ? e.payment_status === 'unpaid'
+      : e.isoDate > currentDateISO)
+    .sort((a, b) => a.isoDate.localeCompare(b.isoDate))
+
+  // Show possible duplicates, but never silently remove spending records.
+  // Auto-generated coaching entries have a stable 'Coaching fee · ' prefix;
+  // a separately entered personal Coaching Fees expense may represent the same transfer.
+  const possibleDuplicateCoaching = recordedExpenses.filter(e =>
+    e.source === 'personal' && e.desc.startsWith('Coaching fee · ')).flatMap(auto =>
+    recordedExpenses.filter(other => other.source === 'personal' && other.id !== auto.id &&
+      !other.desc.startsWith('Coaching fee · ') &&
+      /coach/i.test(other.category + ' ' + other.desc) &&
+      Math.abs(other.amount - auto.amount) < 0.005 &&
+      other.isoDate === auto.isoDate).map(other => ({ auto, other })))
+
+  const filteredExpenses = recordedExpenses
     .filter(e => e.month === selectedMonth)
     .sort((a, b) => b.isoDate.localeCompare(a.isoDate))
   const dashboardExpenses = filteredExpenses.slice(0, 5)
@@ -1339,7 +2466,7 @@ export default function Expenses() {
   const selectedMonthTotal = filteredExpenses.reduce((s, e) => s + Number(e.amount), 0)
   const monthly = availableMonths.map(month => ({
     month,
-    amt: expenses.filter(e => e.month === month).reduce((s, e) => s + Number(e.amount), 0),
+    amt: recordedExpenses.filter(e => e.month === month).reduce((s, e) => s + Number(e.amount), 0),
     current: month === selectedMonth,
   }))
 
@@ -1347,7 +2474,7 @@ export default function Expenses() {
   // Months without records must not be treated as proof that spending improved.
   const previousMonthDate = new Date(selectedYear, selectedMonthParts.monthIdx - 1, 1)
   const previousMonthName = `${MONTH_NAMES_LONG[previousMonthDate.getMonth()]} ${previousMonthDate.getFullYear()}`
-  const previousMonthExpenses = expenses.filter(expense => expense.month === previousMonthName)
+  const previousMonthExpenses = recordedExpenses.filter(expense => expense.month === previousMonthName)
   const previousMonthTotal = previousMonthExpenses.reduce((sum, expense) => sum + Number(expense.amount), 0)
   const hasPreviousMonthData = previousMonthExpenses.length > 0
   const hasSelectedMonthData = filteredExpenses.length > 0
@@ -1443,17 +2570,17 @@ export default function Expenses() {
     )
   }
 
-  const byCategory = Object.keys(categoryInfo)
+  const byCategory = [...new Set(filteredExpenses.map(e => e.category).filter(Boolean))]
     .map(category => {
       const val = filteredExpenses
         .filter(e => e.category === category)
-        .reduce((s, e) => s + Number(e.amount), 0)
+        .reduce((sum, e) => sum + Number(e.amount), 0)
       return {
         category,
-        label: categoryInfo[category].label,
+        label: categoryInfo[category]?.label || category,
         val,
         pct: selectedMonthTotal > 0 ? Math.round((val / selectedMonthTotal) * 100) : 0,
-        color: categoryInfo[category].color,
+        color: categoryInfo[category]?.color || '#64748B',
       }
     })
     .filter(e => e.val > 0)
@@ -1527,26 +2654,35 @@ export default function Expenses() {
   })()
   const openAddExpense = () => {
     setExpenseForm(createEmptyExpenseForm())
+    setExpenseReceipt(null)
     setShowAddExpense(true)
   }
 
   const openEditExpense = expense => {
+    if (String(expense.desc || '').startsWith('Coaching fee · ') || String(expense.desc || '').startsWith('Coach service · ')) {
+      // Linked coaching payments are read-only in Expense Log.
+      // Payment details open only from Coaching Payment History > View Details.
+      return
+    }
     if (expense.source === 'group') {
       setExpenseTab('group')
       return
     }
     setEditingExpense(expense)
+    setExpenseReceipt(null)
     setExpenseForm({
-      date: expense.isoDate,
+      date: expense.dueDate || expense.isoDate,
       category: expense.category,
       desc: expense.desc === 'No description' ? '' : expense.desc,
       amount: String(expense.amount),
+      payment_status: expense.payment_status || 'paid',
     })
   }
 
   const closeExpenseModal = () => {
     setShowAddExpense(false)
     setEditingExpense(null)
+    setExpenseReceipt(null)
     setExpenseForm(createEmptyExpenseForm())
   }
 
@@ -1556,9 +2692,24 @@ export default function Expenses() {
       alert('Please enter a valid date and amount.')
       return false
     }
+    if (!expenseForm.category.trim() || expenseForm.category.trim().length > 60) {
+      alert('Choose a category or enter a custom category (maximum 60 characters).')
+      return false
+    }
     return true
   }
 
+  const attachExpenseReceipt = async (expenseId, userId, file) => {
+    if (!file) return
+    const path = await uploadPaymentReceipt(userId, 'expense', expenseId, file)
+    const { error } = await supabase.from('expenses')
+      .update({ receipt_path: path, receipt_name: file.name, receipt_type: file.type })
+      .eq('id', expenseId).eq('user_id', userId)
+    if (error) {
+      await supabase.storage.from(RECEIPT_BUCKET).remove([path])
+      throw error
+    }
+  }
   const handleAddExpense = async () => {
     if (!validateExpense()) return
     const { data: userData } = await supabase.auth.getUser()
@@ -1567,19 +2718,43 @@ export default function Expenses() {
       alert('Please login first.')
       return
     }
-    const { error } = await supabase.from('expenses').insert({
+    if (expenseForm.recurrence === 'monthly') {
+      const { error: planError } = await supabase.from('expense_recurring_plans').insert({
+        user_id: user.id,
+        category: expenseForm.category.trim(),
+        description: expenseForm.desc.trim() || expenseForm.category.trim(),
+        amount: Number(expenseForm.amount),
+        start_month: `${expenseForm.date.slice(0, 7)}-01`,
+        due_day: Number(expenseForm.date.slice(8, 10)),
+        is_active: true,
+      })
+      if (planError) {
+        window.alert(`Could not save monthly expense: ${planError.message}`)
+        return
+      }
+      await fetchExpenses()
+      closeExpenseModal()
+      return
+    }
+    const { data: createdExpense, error } = await supabase.from('expenses').insert({
       user_id: user.id,
       date: expenseForm.date,
-      category: expenseForm.category,
+      category: expenseForm.category.trim(),
       description: expenseForm.desc.trim() || null,
       amount: Number(expenseForm.amount),
-    })
+      payment_status: expenseForm.payment_status,
+      paid_at: expenseForm.payment_status === 'paid' ? new Date().toISOString() : null,
+    }).select('id').single()
     if (error) {
       console.log(error)
       alert('Failed to add expense.')
       return
     }
-    const { monthKey } = isoToDisplay(expenseForm.date)
+    if (expenseReceipt) {
+      try { await attachExpenseReceipt(createdExpense.id, user.id, expenseReceipt) }
+      catch (receiptError) { window.alert(`Expense saved, but receipt upload failed: ${receiptError.message}. You can add it later by editing the expense.`) }
+    }
+    const { monthKey } = isoToDisplay(expenseForm.payment_status === 'paid' ? getTodayISO() : expenseForm.date)
     setSelectedMonth(monthKey)
     await fetchExpenses()
     closeExpenseModal()
@@ -1591,9 +2766,13 @@ export default function Expenses() {
       .from('expenses')
       .update({
         date: expenseForm.date,
-        category: expenseForm.category,
+        category: expenseForm.category.trim(),
         description: expenseForm.desc.trim() || null,
         amount: Number(expenseForm.amount),
+        payment_status: expenseForm.payment_status,
+        paid_at: expenseForm.payment_status === 'paid'
+          ? (editingExpense.payment_status === 'paid' ? editingExpense.paid_at || null : new Date().toISOString())
+          : null,
       })
       .eq('id', editingExpense.id)
     if (error) {
@@ -1601,7 +2780,13 @@ export default function Expenses() {
       alert('Failed to update expense.')
       return
     }
-    const { monthKey } = isoToDisplay(expenseForm.date)
+    if (expenseReceipt) {
+      try {
+        const { data: authResult } = await supabase.auth.getUser()
+        await attachExpenseReceipt(editingExpense.id, authResult?.user?.id, expenseReceipt)
+      } catch (receiptError) { window.alert(`Expense updated, but receipt upload failed: ${receiptError.message}`) }
+    }
+    const { monthKey } = isoToDisplay(expenseForm.payment_status === 'paid' && editingExpense.payment_status === 'unpaid' ? getTodayISO() : expenseForm.date)
     setSelectedMonth(monthKey)
     await fetchExpenses()
     closeExpenseModal()
@@ -1620,6 +2805,26 @@ export default function Expenses() {
     await fetchExpenses()
     closeExpenseModal()
   }
+  const markUpcomingExpensePaid = async item => {
+    if (item?.source !== 'personal' || item.payment_status !== 'unpaid' || payingExpenseId) return
+    setPayingExpenseId(item.id)
+    try {
+      const { data: userData } = await supabase.auth.getUser()
+      if (!userData?.user?.id) throw new Error('Please sign in again.')
+      const { error } = await supabase.from('expenses')
+        .update({ payment_status: 'paid', paid_at: new Date().toISOString() })
+        .eq('id', item.id)
+        .eq('user_id', userData.user.id)
+        .eq('payment_status', 'unpaid')
+      if (error) throw error
+      setSelectedMonth(isoToDisplay(getTodayISO()).monthKey)
+      await fetchExpenses()
+    } catch (error) {
+      console.error('Mark expense paid:', error)
+      alert(error?.message || 'Could not mark this expense as paid.')
+    } finally { setPayingExpenseId(null) }
+  }
+
   if (loading && !showLoader) {
     return null
   }
@@ -1902,6 +3107,11 @@ export default function Expenses() {
               ))
             )}
           </div>
+          <CoachServicePayments userId={currentUserId} onPaymentRecorded={fetchExpenses} />
+          <RecurringExpenses userId={currentUserId} onChanged={fetchExpenses} />
+          <CoachingFeesPanel userId={currentUserId} onPaymentRecorded={fetchExpenses}
+            upcomingExpenses={upcomingExpenseItems} onOpenExpense={openEditExpense}
+            onMarkExpensePaid={markUpcomingExpensePaid} paymentBusyId={payingExpenseId} />
           <div className={styles.card}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, gap: 12 }}>
               <div>
@@ -1977,6 +3187,10 @@ export default function Expenses() {
                 </select>
               </div>
             </div>
+            {possibleDuplicateCoaching.some(pair => pair.auto.month === selectedMonth) &&
+              <div style={{ padding:'10px 12px', marginBottom:10, borderRadius:8, background:'#FFF7ED', color:'#9A3412', fontSize:12 }}>
+                Possible duplicate coaching payment: you have both an automatically recorded fee and a separate expense with the same amount and date. Review these entries before deleting one.
+              </div>}
             {filteredExpenses.length === 0 ? (
               <div style={{ textAlign: 'center', color: C.muted, padding: 20, fontSize: 13 }}>
                 No expenses recorded for this month.
@@ -2384,6 +3598,11 @@ export default function Expenses() {
           onChange={handleExpenseChange}
           onSave={handleAddExpense}
           onClose={closeExpenseModal}
+          savedCategories={savedExpenseCategories}
+          onReceiptSelected={setExpenseReceipt}
+          receiptPath={null}
+          onSaveCategory={saveExpenseCategory}
+          onRemoveCategory={removeExpenseCategory}
         />
       )}
       {editingExpense && (
@@ -2394,6 +3613,11 @@ export default function Expenses() {
           onSave={handleSaveEditExpense}
           onClose={closeExpenseModal}
           onDelete={handleDeleteExpense}
+          savedCategories={savedExpenseCategories}
+          onReceiptSelected={setExpenseReceipt}
+          receiptPath={editingExpense?.receipt_path}
+          onSaveCategory={saveExpenseCategory}
+          onRemoveCategory={removeExpenseCategory}
         />
       )}
       {showBudgetModal && (

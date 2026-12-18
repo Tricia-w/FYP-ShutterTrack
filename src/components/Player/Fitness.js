@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import NotificationBell from '../Notifications/NotificationBell'
 import { supabase } from '../../lib/supabaseClient'
 import { calculateFitnessSummary } from '../../utils/fitnessScore'
+import { calculateRecoveryInsights } from '../../utils/recoveryAnalytics'
+import RecoveryInsightsPanel from './fitness/components/RecoveryInsightsPanel'
 import styles from '../Layout/Pages.module.css'
 import Loader from '../Loader/Loader'
 import useLoadingDelay from '../Loader/LoadingDelay'
@@ -972,7 +974,8 @@ function rowToRecovery(row) {
     sleep: Number(row.sleep_hours || 0),
     tiredness: Number(row.fatigue_level || 0),
     muscleAche: Number(row.soreness_level || 0),
-    hr: Number(row.resting_hr || 0),
+    // Preserve missing BPM as null, rather than converting it into a false 0 BPM.
+    hr: row.resting_hr == null || row.resting_hr === '' ? null : Number(row.resting_hr),
     notes: row.notes || '',
   }
 }
@@ -2384,7 +2387,7 @@ function AllFitnessRecordsModal({
                     </div>
 
                     <div style={{ fontSize: 11 }}>
-                      HR <strong>{item.hr} bpm</strong>
+                      HR <strong>{item.hr == null ? 'Not recorded' : `${item.hr} bpm`}</strong>
                     </div>
                   </div>
                 ))
@@ -2802,6 +2805,11 @@ export default function Fitness() {
 
   const [personalNote, setPersonalNote] = useState('')
   const [draftPersonalNote, setDraftPersonalNote] = useState('')
+  const [generatingFitnessAIPlan, setGeneratingFitnessAIPlan] = useState(false)
+  const [fitnessAIPlanNotes, setFitnessAIPlanNotes] = useState('')
+  const [fitnessAIPlanTone, setFitnessAIPlanTone] = useState('practical')
+  const [fitnessAIPlanError, setFitnessAIPlanError] = useState('')
+  const [showFitnessAIPlanModal, setShowFitnessAIPlanModal] = useState(false)
   const [personalActionPlan, setPersonalActionPlan] = useState('')
   const [draftPersonalActionPlan, setDraftPersonalActionPlan] = useState('')
   const [
@@ -2867,10 +2875,6 @@ export default function Fitness() {
     emptyFitnessGoal()
   )
   const trainingTableRef = useRef(null)
-  const trainingCardRef = useRef(null)
-  const rightFitnessStackRef = useRef(null)
-  const injuryLogCardRef = useRef(null)
-  const [trainingSectionHeight, setTrainingSectionHeight] = useState(null)
 
   useEffect(() => {
     if (!hasCoach && filter.source !== 'All') {
@@ -3277,107 +3281,6 @@ export default function Fitness() {
     filter.status,
     filter.source,
     filter.search,
-  ])
-
-  useLayoutEffect(() => {
-    const trainingCard =
-      trainingCardRef.current
-    const injuryCard =
-      injuryLogCardRef.current
-
-    if (!trainingCard || !injuryCard) {
-      setTrainingSectionHeight(null)
-      return undefined
-    }
-
-    let frameId = null
-
-    const syncTrainingHeight = () => {
-      if (frameId) {
-        cancelAnimationFrame(frameId)
-      }
-
-      frameId = requestAnimationFrame(() => {
-        const isStackedLayout =
-          typeof window !== 'undefined' &&
-          window.innerWidth <= 900
-
-        if (isStackedLayout) {
-          setTrainingSectionHeight(null)
-          return
-        }
-
-        const trainingRect =
-          trainingCard.getBoundingClientRect()
-
-        const injuryRect =
-          injuryCard.getBoundingClientRect()
-
-        const exactHeight =
-          Math.round(
-            injuryRect.bottom -
-            trainingRect.top
-          )
-
-        if (
-          Number.isFinite(exactHeight) &&
-          exactHeight > 0
-        ) {
-          setTrainingSectionHeight(
-            current =>
-              current === exactHeight
-                ? current
-                : exactHeight
-          )
-        }
-      })
-    }
-
-    syncTrainingHeight()
-
-    const observer =
-      typeof ResizeObserver !== 'undefined'
-        ? new ResizeObserver(syncTrainingHeight)
-        : null
-
-    /*
-     * IMPORTANT:
-     * Observe only the right-side reference cards.
-     * Do NOT observe the Training Log itself, otherwise changing its
-     * height can trigger another measurement and create a feedback loop.
-     */
-    const rightStack =
-      rightFitnessStackRef.current
-
-    if (rightStack) {
-      observer?.observe(rightStack)
-    }
-
-    observer?.observe(injuryCard)
-
-    window.addEventListener(
-      'resize',
-      syncTrainingHeight
-    )
-
-    return () => {
-      if (frameId) {
-        cancelAnimationFrame(frameId)
-      }
-
-      observer?.disconnect()
-
-      window.removeEventListener(
-        'resize',
-        syncTrainingHeight
-      )
-    }
-  }, [
-    loading,
-    showLoader,
-    tests.length,
-    recoveryLogs.length,
-    injuries.length,
   ])
 
   useEffect(() => {
@@ -3861,6 +3764,14 @@ export default function Fitness() {
         Number(fitnessScore),
     }
   }, [indicators, fitnessScore])
+
+  // Last seven calendar days, with coach-approved completed sessions only.
+  const recoveryInsights = useMemo(() => calculateRecoveryInsights({
+    recoveryLogs,
+    sessions: verifiedTrainingSessions,
+    scheduleList,
+    activeInjuries,
+  }), [recoveryLogs, verifiedTrainingSessions, scheduleList, activeInjuries])
 
   const hasRecoveryData = Boolean(latestRecovery)
 
@@ -5509,7 +5420,7 @@ export default function Fitness() {
       sleep: row.sleep,
       tiredness: row.tiredness,
       muscleAche: row.muscleAche,
-      hr: row.hr,
+      hr: row.hr == null ? '' : row.hr,
       notes: row.notes,
     })
   }
@@ -5974,16 +5885,28 @@ export default function Fitness() {
   const saveRecovery = async () => {
     if (saving) return
 
-    const heartRate = Number(recoveryForm.hr)
+    // BPM is optional: blank input is stored as NULL, never 0.
+    // Keep the existing OCR/manual BPM entry and validate it if supplied.
+    const bpmText = String(recoveryForm.hr ?? '').trim()
+    const heartRate = bpmText === '' ? null : Number(bpmText)
 
     if (
-      !Number.isFinite(heartRate) ||
-      heartRate < 30 ||
-      heartRate > 220
+      heartRate !== null &&
+      (!Number.isInteger(heartRate) || heartRate < 30 || heartRate > 220)
     ) {
       setLoadError(
-        'Please enter a valid resting heart rate between 30 and 220 BPM, or upload a clear BPM image.'
+        'Resting heart rate is optional. If entered, use a whole number between 30 and 220 BPM.'
       )
+      return
+    }
+
+    const sleep = Number(recoveryForm.sleep)
+    const tiredness = Number(recoveryForm.tiredness)
+    const muscleAche = Number(recoveryForm.muscleAche)
+    if (recoveryForm.sleep === '' || !Number.isFinite(sleep) || sleep < 0 || sleep > 24 ||
+        recoveryForm.tiredness === '' || !Number.isInteger(tiredness) || tiredness < 0 || tiredness > 10 ||
+        recoveryForm.muscleAche === '' || !Number.isInteger(muscleAche) || muscleAche < 0 || muscleAche > 10) {
+      setLoadError('Please enter sleep hours (0–24), tiredness (0–10), and muscle soreness (0–10).')
       return
     }
 
@@ -6001,9 +5924,9 @@ export default function Fitness() {
       const payload = {
         user_id: uid,
         log_date: recoveryForm.date,
-        sleep_hours: Number(recoveryForm.sleep),
-        fatigue_level: Number(recoveryForm.tiredness),
-        soreness_level: Number(recoveryForm.muscleAche),
+        sleep_hours: sleep,
+        fatigue_level: tiredness,
+        soreness_level: muscleAche,
         resting_hr: heartRate,
         notes: recoveryForm.notes.trim(),
         updated_at: new Date().toISOString(),
@@ -6457,70 +6380,35 @@ export default function Fitness() {
       }
     }
 
-  const savePersonalNote = async () => {
-    setSaving(true)
-    setLoadError('')
-
+  // Gemini supplies a draft only; the user must review and save it manually.
+  const generatePersonalFitnessPlan = async () => {
+    if (generatingFitnessAIPlan || saving || hasCoach) return
+    if (draftPersonalActionPlan.trim() &&
+        !window.confirm('Replace the current fitness action-plan draft with an AI suggestion? Your saved plan will not change until you click Save Action Plan.')) return
+    setGeneratingFitnessAIPlan(true)
+    setFitnessAIPlanError('')
     try {
-      const uid = await getUserId()
-
-      const { data, error } = await supabase
-        .from('fitness_coach_notes')
-        .upsert(
-          {
-            user_id: uid,
-            note: draftPersonalNote.trim(),
-            action_plan:
-              draftPersonalActionPlan.trim()
-                ? encodePersonalActionPlan({
-                    text: draftPersonalActionPlan,
-                    deadline:
-                      draftPersonalActionPlanDeadline,
-                    completion:
-                      draftPersonalActionPlanCompletion,
-                  })
-                : null,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'user_id' }
-        )
-        .select('*')
-        .single()
-
-      if (error) throw error
-
-      setPersonalNote(data.note || '')
-      setDraftPersonalNote(data.note || '')
-
-      const savedPersonalActionPlan =
-        decodePersonalActionPlan(
-          data.action_plan || ''
-        )
-
-      setPersonalActionPlan(
-        savedPersonalActionPlan.text
-      )
-      setDraftPersonalActionPlan(
-        savedPersonalActionPlan.text
-      )
-      setPersonalActionPlanDeadline(
-        savedPersonalActionPlan.deadline
-      )
-      setDraftPersonalActionPlanDeadline(
-        savedPersonalActionPlan.deadline
-      )
-      setPersonalActionPlanCompletion(
-        savedPersonalActionPlan.completion
-      )
-      setDraftPersonalActionPlanCompletion(
-        savedPersonalActionPlan.completion
-      )
-      setEditingPersonalActionPlan(false)
-    } catch (err) {
-      setLoadError(err.message || 'Failed to save note.')
-    } finally {
-      setSaving(false)
-    }
+      const { data, error } = await supabase.functions.invoke('shuttletrack-ai-fitness-plan', {
+        method: 'POST',
+        body: { notes: fitnessAIPlanNotes.trim().slice(0, 800), tone: fitnessAIPlanTone },
+      })
+      if (error) {
+        let detail = null
+        try { detail = await error.context?.json?.() } catch { /* use original error */ }
+        throw new Error(detail?.error || detail?.message || error.message || 'Could not generate a fitness plan.')
+      }
+      if (!data?.plan || !String(data.plan).trim()) throw new Error('AI returned an empty fitness action plan.')
+      // Stage a NEW plan in the editor only. The previously saved plan,
+      // deadline and progress stay unchanged until Save Action Plan succeeds.
+      setDraftPersonalActionPlan(String(data.plan).trim().slice(0, 1000))
+      setDraftPersonalActionPlanDeadline('')
+      setDraftPersonalActionPlanCompletion(0)
+      setEditingPersonalActionPlan(true)
+      setShowFitnessAIPlanModal(false)
+    } catch (error) {
+      console.error('Fitness AI action plan:', error)
+      setFitnessAIPlanError(error.message || 'AI is unavailable. You can still write a plan manually.')
+    } finally { setGeneratingFitnessAIPlan(false) }
   }
 
   const savePersonalActionPlan = async () => {
@@ -6604,6 +6492,7 @@ export default function Fitness() {
       setDraftPersonalActionPlanCompletion(
         savedPersonalActionPlan.completion
       )
+      setEditingPersonalActionPlan(false)
     } catch (err) {
       setLoadError(
         err.message ||
@@ -6760,6 +6649,15 @@ export default function Fitness() {
               onClick={openAddInjury}
             >
               + Log Injury
+            </button>
+
+            <button
+              type="button"
+              className={styles.btnOutline}
+              onClick={exportReport}
+              style={{ height: 36, minHeight: 36, padding: '0 14px', boxSizing: 'border-box', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap' }}
+            >
+              Export Report
             </button>
 
             <NotificationBell
@@ -7537,80 +7435,19 @@ export default function Fitness() {
         </div>
       </div>
 
+      {/* Two independent desktop columns: naturally aligned bottoms. */}
+      <div className="fitness-overview-mosaic">
+        <div className="fitness-overview-left">
       <div
         className="fitness-mobile-two-column"
         style={{
           display: 'grid',
-          gridTemplateColumns: '1fr 1fr',
+          gridTemplateColumns: 'minmax(0, 1fr)',
           gap: 16,
+          alignItems: 'stretch',
           marginBottom: 16,
         }}
       >
-        <div className={styles.card}>
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: 10,
-              marginBottom: 12,
-            }}
-          >
-            <div className={styles.cardTitle} style={{ marginBottom: 0 }}>
-              Personal Note
-            </div>
-
-            <button
-              className={styles.btnOutline}
-              style={{ fontSize: 14, padding: '7px 14px' }}
-              onClick={exportReport}
-            >
-              Export Report
-            </button>
-          </div>
-
-          <div
-            style={{
-              marginBottom: 10,
-              fontSize: 14,
-              lineHeight: 1.55,
-              color: 'var(--text-muted, #8892A4)',
-            }}
-          >
-            Use this to write your own fitness reminder.
-          </div>
-
-          <textarea
-            className={styles.formTextarea}
-            placeholder="e.g. Need to improve footwork and reduce tiredness this week."
-            value={draftPersonalNote}
-            onChange={event =>
-              setDraftPersonalNote(event.target.value)
-            }
-            style={{
-              minHeight: 120,
-            }}
-          />
-
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'flex-end',
-              alignItems: 'center',
-              gap: 10,
-              marginTop: 10,
-            }}
-          >
-            <button
-              className={styles.btnPrimary}
-              onClick={savePersonalNote}
-              disabled={saving}
-            >
-              Save Note
-            </button>
-          </div>
-        </div>
-
         {hasCoach && (
           <div className={styles.card}>
             <div
@@ -7984,51 +7821,58 @@ export default function Fitness() {
         )}
 
         {!hasCoach && (
-          <div className={styles.card}>
+          <div className={styles.card} style={{ minWidth: 0 }}>
             <div
               style={{
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
-                gap: 10,
-                marginBottom: 12,
                 flexWrap: 'wrap',
+                gap: 8,
               }}
             >
-              <div
-                className={styles.cardTitle}
-                style={{ marginBottom: 0 }}
-              >
+              <div className={styles.cardTitle} style={{ marginBottom: 0 }}>
                 My Fitness Action Plan
               </div>
-
-              <span
-                style={{
-                  padding: '4px 9px',
-                  borderRadius: 999,
-                  background:
-                    'color-mix(in srgb, #1A5FFF 10%, var(--card, #FFFFFF))',
-                  color: '#1A5FFF',
-                  fontSize: 13,
-                  fontWeight: 700,
-                }}
-              >
-                Self-managed
-              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={styles.btnOutline}
+                  onClick={() => {
+                    setFitnessAIPlanError('')
+                    setShowFitnessAIPlanModal(true)
+                  }}
+                  disabled={generatingFitnessAIPlan || saving}
+                >
+                  ✦ AI Generate Plan
+                </button>
+                <span
+                  style={{
+                    padding: '4px 10px',
+                    borderRadius: 999,
+                    background: 'color-mix(in srgb, #1A5FFF 10%, var(--card, #FFFFFF))',
+                    color: '#1A5FFF',
+                    fontSize: 12,
+                    fontWeight: 700,
+                  }}
+                >
+                  Self-managed
+                </span>
+              </div>
             </div>
 
-            <div
+            <p
               style={{
-                marginBottom: 10,
+                margin: '12px 0',
                 fontSize: 14,
-                lineHeight: 1.55,
+                lineHeight: 1.6,
                 color: 'var(--text-muted, #8892A4)',
               }}
             >
               Set clear fitness goals for yourself. Write what you plan to do,
               how often you will do it, and what you want to improve before
               your next review.
-            </div>
+            </p>
 
             <div
               style={{
@@ -8051,7 +7895,9 @@ export default function Fitness() {
                   )
                 }
                 style={{
-                  minHeight: 120,
+                  width: '100%',
+                  minHeight: 128,
+                  boxSizing: 'border-box',
                   background:
                     Boolean(personalActionPlan) &&
                     !editingPersonalActionPlan
@@ -8096,9 +7942,9 @@ export default function Fitness() {
               style={{
                 display: 'grid',
                 gridTemplateColumns:
-                  'minmax(180px, 0.7fr) minmax(260px, 1.3fr)',
-                gap: 16,
-                marginTop: 14,
+                  'minmax(0, 1fr) minmax(0, 1.7fr)',
+                gap: 14,
+                marginTop: 12,
                 alignItems: 'end',
               }}
             >
@@ -8338,40 +8184,16 @@ export default function Fitness() {
           </div>
         )}
       </div>
-
-      <div
-        className="fitness-mobile-three-column"
-        style={{
-          display: 'grid',
-          gridTemplateColumns: '1.65fr 0.9fr 0.9fr',
-          gap: 16,
-          marginBottom: 16,
-          alignItems: 'start',
-        }}
-      >
         <div
-          ref={trainingCardRef}
           className={`${styles.card} fitness-training-card`}
           style={{
-            gridColumn: '1',
 
-            height:
-              trainingSectionHeight
-                ? `${trainingSectionHeight}px`
-                : 'auto',
-            minHeight:
-              trainingSectionHeight
-                ? `${trainingSectionHeight}px`
-                : 0,
-            maxHeight:
-              trainingSectionHeight
-                ? `${trainingSectionHeight}px`
-                : 'none',
+            minHeight: 0,
             boxSizing: 'border-box',
             display: 'flex',
             flexDirection: 'column',
             overflow: 'hidden',
-            alignSelf: 'start',
+            alignSelf: 'stretch',
           }}
         >
           <div style={{ marginBottom: 14, flexShrink: 0 }}>
@@ -8401,8 +8223,8 @@ export default function Fitness() {
             style={{
               display: 'grid',
               gridTemplateColumns: hasCoach
-                ? 'minmax(240px, 1fr) minmax(130px, 165px) minmax(130px, 165px) auto'
-                : 'minmax(260px, 1fr) minmax(140px, 180px) auto',
+                ? 'minmax(0, 1fr) minmax(0, 125px) minmax(0, 125px) auto'
+                : 'minmax(0, 1fr) minmax(0, 145px) auto',
               gap: 8,
               marginBottom: 10,
               alignItems: 'center',
@@ -8505,7 +8327,7 @@ export default function Fitness() {
               style={{
                 display: 'grid',
                 gridTemplateColumns:
-                  '64px 114px minmax(160px, 1.3fr) minmax(190px, 1.7fr) 110px',
+                  'minmax(55px, .65fr) minmax(85px, 1fr) minmax(100px, 1.6fr) minmax(90px, 1.25fr) minmax(80px, .9fr)',
                 gap: 10,
                 padding: '0 10px 8px',
                 color: '#8892A4',
@@ -8514,8 +8336,8 @@ export default function Fitness() {
                 alignItems: 'center',
                 boxSizing: 'border-box',
                 flexShrink: 0,
-                width: 700,
-                minWidth: 700,
+                width: '100%',
+                minWidth: 0,
               }}
             >
               <div>Date</div>
@@ -8541,8 +8363,8 @@ export default function Fitness() {
               <div
                 className="fitness-training-body"
                 style={{
-                  width: 700,
-                  minWidth: 700,
+                  width: '100%',
+                  minWidth: 0,
                   flex: 1,
                   minHeight: 0,
                   maxHeight: '100%',
@@ -8551,7 +8373,7 @@ export default function Fitness() {
                   overscrollBehavior: 'contain',
                 }}
               >
-                {tableSessions.map(t => {
+                {tableSessions.slice(0, 8).map(t => {
                   const statusText = String(
                     t.status || 'Scheduled'
                   )
@@ -8569,11 +8391,11 @@ export default function Fitness() {
                       title="View training details"
                       style={{
                         cursor: 'pointer',
-                        width: 700,
-                        minWidth: 700,
+                        width: '100%',
+                        minWidth: 0,
                         display: 'grid',
                         gridTemplateColumns:
-                          '64px 114px minmax(160px, 1.3fr) minmax(190px, 1.7fr) 110px',
+                          'minmax(55px, .65fr) minmax(85px, 1fr) minmax(100px, 1.6fr) minmax(90px, 1.25fr) minmax(80px, .9fr)',
                         gap: 10,
                         alignItems: 'center',
                         boxSizing: 'border-box',
@@ -8694,28 +8516,113 @@ export default function Fitness() {
               </div>
             )}
           </div>
+          {tableSessions.length > 8 && (
+            <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--line, #E8EEF8)', textAlign: 'center', flexShrink: 0 }}>
+              <button
+                type="button"
+                className={styles.btnOutline}
+                onClick={() => setAllRecordsView('training')}
+                style={{ fontSize: 13, fontWeight: 700 }}
+              >
+                View all {tableSessions.length} training records
+              </button>
+            </div>
+          )}
         </div>
-
+        </div>
+        <div className="fitness-overview-right">
         <div
-          ref={rightFitnessStackRef}
-          className="fitness-right-stack"
+          className={`${styles.card} fitness-recovery-card`}
           style={{
-            gridColumn: '2 / 4',
-            display: 'grid',
-            gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-            gridTemplateRows: 'auto auto',
-            gap: 16,
             minWidth: 0,
-            alignContent: 'start',
-            alignSelf: 'start',
-            height: 'fit-content',
           }}
         >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+              <button
+                type="button"
+                className={styles.cardTitle}
+                onClick={() => setAllRecordsView('recovery')}
+                title="View all recovery check-ins"
+                style={{
+                  marginBottom: 0,
+                  padding: 0,
+                  border: 'none',
+                  background: 'transparent',
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                }}
+              >
+                Recovery Check-in
+              </button>
+              <button className={styles.btnOutline} style={{ fontSize: 14, padding: '7px 14px' }} onClick={openAddRecovery}>Add</button>
+            </div>
+
+            {!loading && !loadError && !hasRecoveryToday && (
+              <div style={{
+                display: 'flex', alignItems: 'center', gap: 10,
+                padding: '10px 12px', marginBottom: 10, borderRadius: 10,
+                background: 'var(--soft, #F7F9FF)',
+                border: '1px solid var(--line, #EEF1F8)',
+                color: 'var(--text, #0D1B3E)',
+              }}>
+                <span style={{ flexShrink: 0, color: '#7C3AED', display: 'flex' }}>
+                  <FitnessIcon type="heart" size={20} />
+                </span>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 12, fontWeight: 700 }}>Today's Recovery Check-in</div>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted, #8892A4)', lineHeight: 1.5, marginTop: 3 }}>
+                    You haven't recorded your recovery today.
+                  </div>
+                </div>
+                <span className={styles.badgeGray} style={{ fontSize: 10, flexShrink: 0 }}>Not recorded</span>
+              </div>
+            )}
+
+            {[
+              { label: 'Sleep Hours', val: latestRecovery ? `${latestRecovery.sleep} h` : '-', badge: latestRecovery ? (latestRecovery.sleep >= 7 ? 'Good' : 'Low') : 'No data', color: latestRecovery ? (latestRecovery.sleep >= 7 ? 'green' : 'amber') : 'gray' },
+              { label: 'Tiredness', val: latestRecovery ? `${latestRecovery.tiredness} /10` : '-', badge: latestRecovery ? (latestRecovery.tiredness <= 3 ? 'Low' : 'Moderate') : 'No data', color: latestRecovery ? (latestRecovery.tiredness <= 3 ? 'green' : 'amber') : 'gray' },
+              { label: 'Muscle Ache', val: latestRecovery ? `${latestRecovery.muscleAche} /10` : '-', badge: latestRecovery ? (latestRecovery.muscleAche <= 3 ? 'Low' : 'Moderate') : 'No data', color: latestRecovery ? (latestRecovery.muscleAche <= 3 ? 'green' : 'amber') : 'gray' },
+              { label: 'Resting Heart Rate', val: latestRecovery?.hr != null ? `${latestRecovery.hr} bpm` : 'Not recorded', badge: latestRecovery?.hr != null ? 'Saved' : 'Optional', color: latestRecovery?.hr != null ? 'green' : 'gray' },
+              {
+                label: 'Recovery Score',
+                val: hasRecoveryData ? `${recoveryScore} /100` : '-',
+                badge: recoveryStatus,
+                color: !hasRecoveryData
+                  ? 'gray'
+                  : recoveryScore >= 75
+                    ? 'green'
+                    : recoveryScore >= 55
+                      ? 'amber'
+                      : 'red',
+              },
+            ].map((r, i) => (
+              <div key={i} className={styles.statRow}>
+                <span className={styles.statLabel}>{r.label}</span>
+                <span className={styles.statVal}>
+                  {r.val}
+                  <span className={getBadgeClass(r.color)} style={{ fontSize: 13, marginLeft: 8 }}>{r.badge}</span>
+                </span>
+              </div>
+            ))}
+
+            <RecoveryInsightsPanel insights={recoveryInsights} />
+
+            <div style={{ marginTop: 12, borderTop: '1px solid #EEF2F7', paddingTop: 10 }}>
+              {[...recoveryLogs].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 3).map(r => (
+                <div key={r.id} className={styles.listRow} onClick={() => openEditRecovery(r)} style={{ cursor: 'pointer', borderRadius: 8 }}>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: 14, fontWeight: 700 }}>{fmtDate(r.date)}</div>
+                    <div style={{ fontSize: 14, color: '#8892A4' }}>Sleep {r.sleep}h · Tired {r.tiredness}/10 · Ache {r.muscleAche}/10</div>
+                  </div>
+                  {pencilIcon}
+                </div>
+              ))}
+            </div>
+        </div>
+          <div className="fitness-overview-bottom">
         <div
           className={`${styles.card} fitness-tests-card`}
           style={{
-            gridColumn: '1',
-            gridRow: '1',
             minHeight: 0,
             boxSizing: 'border-box',
             display: 'flex',
@@ -8846,105 +8753,11 @@ export default function Fitness() {
             </div>
           )}
         </div>
-
         <div
-          className={`${styles.card} fitness-recovery-card`}
-          style={{
-            gridColumn: '2',
-            gridRow: '1',
-            minWidth: 0,
-          }}
-        >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-              <button
-                type="button"
-                className={styles.cardTitle}
-                onClick={() => setAllRecordsView('recovery')}
-                title="View all recovery check-ins"
-                style={{
-                  marginBottom: 0,
-                  padding: 0,
-                  border: 'none',
-                  background: 'transparent',
-                  cursor: 'pointer',
-                  textAlign: 'left',
-                }}
-              >
-                Recovery Check-in
-              </button>
-              <button className={styles.btnOutline} style={{ fontSize: 14, padding: '7px 14px' }} onClick={openAddRecovery}>Add</button>
-            </div>
-
-            {!loading && !loadError && !hasRecoveryToday && (
-              <div style={{
-                display: 'flex', alignItems: 'center', gap: 10,
-                padding: '10px 12px', marginBottom: 10, borderRadius: 10,
-                background: 'var(--soft, #F7F9FF)',
-                border: '1px solid var(--line, #EEF1F8)',
-                color: 'var(--text, #0D1B3E)',
-              }}>
-                <span style={{ flexShrink: 0, color: '#7C3AED', display: 'flex' }}>
-                  <FitnessIcon type="heart" size={20} />
-                </span>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ fontSize: 12, fontWeight: 700 }}>Today's Recovery Check-in</div>
-                  <div style={{ fontSize: 11, color: 'var(--text-muted, #8892A4)', lineHeight: 1.5, marginTop: 3 }}>
-                    You haven't recorded your recovery today.
-                  </div>
-                </div>
-                <span className={styles.badgeGray} style={{ fontSize: 10, flexShrink: 0 }}>Not recorded</span>
-              </div>
-            )}
-
-            {[
-              { label: 'Sleep Hours', val: latestRecovery ? `${latestRecovery.sleep} h` : '-', badge: latestRecovery ? (latestRecovery.sleep >= 7 ? 'Good' : 'Low') : 'No data', color: latestRecovery ? (latestRecovery.sleep >= 7 ? 'green' : 'amber') : 'gray' },
-              { label: 'Tiredness', val: latestRecovery ? `${latestRecovery.tiredness} /10` : '-', badge: latestRecovery ? (latestRecovery.tiredness <= 3 ? 'Low' : 'Moderate') : 'No data', color: latestRecovery ? (latestRecovery.tiredness <= 3 ? 'green' : 'amber') : 'gray' },
-              { label: 'Muscle Ache', val: latestRecovery ? `${latestRecovery.muscleAche} /10` : '-', badge: latestRecovery ? (latestRecovery.muscleAche <= 3 ? 'Low' : 'Moderate') : 'No data', color: latestRecovery ? (latestRecovery.muscleAche <= 3 ? 'green' : 'amber') : 'gray' },
-              { label: 'Resting Heart Rate', val: latestRecovery ? `${latestRecovery.hr} bpm` : '-', badge: latestRecovery ? 'Saved' : 'No data', color: latestRecovery ? 'green' : 'gray' },
-              {
-                label: 'Recovery Score',
-                val: hasRecoveryData ? `${recoveryScore} /100` : '-',
-                badge: recoveryStatus,
-                color: !hasRecoveryData
-                  ? 'gray'
-                  : recoveryScore >= 75
-                    ? 'green'
-                    : recoveryScore >= 55
-                      ? 'amber'
-                      : 'red',
-              },
-            ].map((r, i) => (
-              <div key={i} className={styles.statRow}>
-                <span className={styles.statLabel}>{r.label}</span>
-                <span className={styles.statVal}>
-                  {r.val}
-                  <span className={getBadgeClass(r.color)} style={{ fontSize: 13, marginLeft: 8 }}>{r.badge}</span>
-                </span>
-              </div>
-            ))}
-
-            <div style={{ marginTop: 12, borderTop: '1px solid #EEF2F7', paddingTop: 10 }}>
-              {[...recoveryLogs].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 3).map(r => (
-                <div key={r.id} className={styles.listRow} onClick={() => openEditRecovery(r)} style={{ cursor: 'pointer', borderRadius: 8 }}>
-                  <div style={{ flex: 1 }}>
-                    <div style={{ fontSize: 14, fontWeight: 700 }}>{fmtDate(r.date)}</div>
-                    <div style={{ fontSize: 14, color: '#8892A4' }}>Sleep {r.sleep}h · Tired {r.tiredness}/10 · Ache {r.muscleAche}/10</div>
-                  </div>
-                  {pencilIcon}
-                </div>
-              ))}
-            </div>
-        </div>
-
-        <div
-          ref={injuryLogCardRef}
           className={`${styles.card} fitness-injury-card`}
           style={{
-            gridColumn: '1 / 3',
-            gridRow: '2',
             minWidth: 0,
-            height: 'fit-content',
-            alignSelf: 'start',
+            alignSelf: 'stretch',
           }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
@@ -8970,7 +8783,7 @@ export default function Fitness() {
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'minmax(0, 1fr) 145px',
+                gridTemplateColumns: 'minmax(0, 1fr) minmax(95px, 36%)',
                 gap: 18,
                 alignItems: 'center',
               }}
@@ -9011,7 +8824,7 @@ export default function Fitness() {
                       style={{
                         display: 'grid',
                         gridTemplateColumns:
-                          'minmax(0, 1fr) 112px',
+                          'minmax(0, 1fr) auto',
                         gap: 10,
                         alignItems: 'center',
                         minHeight: 68,
@@ -9086,7 +8899,7 @@ export default function Fitness() {
 
               <div
                 style={{
-                  minWidth: 145,
+                  minWidth: 0,
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
@@ -9099,11 +8912,196 @@ export default function Fitness() {
               </div>
             </div>
         </div>
+          </div>
         </div>
       </div>
 
       <style>
         {`
+          /* ShuttleTrack Fitness: balanced two-column dashboard.
+             Each column flows independently, so the smaller cards never
+             wait for the other column's row to end. */
+          .fitness-overview-mosaic {
+            display: grid;
+            grid-template-columns: minmax(0, 0.91fr) minmax(0, 1.09fr);
+            gap: 14px;
+            align-items: stretch;
+            width: 100%;
+            min-width: 0;
+            margin-bottom: 16px;
+          }
+
+          .fitness-overview-left,
+          .fitness-overview-right {
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+            min-width: 0;
+            min-height: 0;
+          }
+
+          /* Desktop: stretch the two column stacks to one shared bottom edge.
+             Only the final card in each stack absorbs remaining height;
+             the Action Plan and Recovery cards keep their natural sizes. */
+          .fitness-overview-mosaic {
+            align-items: stretch;
+          }
+          .fitness-overview-left,
+          .fitness-overview-right {
+            align-self: stretch;
+            min-height: 0;
+          }
+          .fitness-overview-left > .fitness-mobile-two-column {
+            display: flex !important;
+            flex-direction: column;
+            gap: 14px;
+            width: 100%;
+            min-width: 0;
+            margin: 0 !important;
+            align-items: stretch;
+          }
+          .fitness-overview-left > .fitness-mobile-two-column > * {
+            min-width: 0;
+            height: auto !important;
+          }
+          .fitness-overview-mosaic .fitness-training-card {
+            height: auto !important;
+            max-height: none !important;
+            min-height: 0 !important;
+            flex: 1 1 auto;
+            align-self: stretch;
+            overflow: hidden;
+          }
+          .fitness-overview-mosaic .fitness-training-card .fitness-training-table-wrap {
+            flex: 0 0 auto;
+            height: auto;
+            max-height: none;
+            min-height: 0;
+            overflow-x: auto;
+            overflow-y: hidden;
+          }
+          .fitness-overview-mosaic .fitness-training-card .fitness-training-body {
+            flex: 0 0 auto;
+            height: auto;
+            max-height: none !important;
+            overflow-y: visible !important;
+            overflow-x: hidden !important;
+          }
+          .fitness-overview-mosaic .fitness-recovery-card {
+            height: auto !important;
+            min-height: 0 !important;
+            flex: 0 0 auto;
+            align-self: stretch;
+          }
+          .fitness-overview-bottom {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 14px;
+            align-items: stretch;
+            flex: 1 1 auto;
+            min-width: 0;
+          }
+          .fitness-overview-bottom .fitness-tests-card,
+          .fitness-overview-bottom .fitness-injury-card {
+            min-width: 0;
+            height: auto !important;
+            min-height: 0 !important;
+            align-self: stretch;
+            box-sizing: border-box;
+          }
+
+          /* Recovery Insights opens independently from the Training Log.
+             With the disclosure collapsed, retain the user's aligned
+             desktop bottom edges. When opened, do not make the left column
+             grow to match the taller Recovery card: let only the right
+             column extend naturally. :has() is supported by modern Chrome. */
+          @media (min-width: 1181px) {
+            .fitness-overview-mosaic:has(#shuttletrack-recovery-insights-content) {
+              align-items: start;
+            }
+            .fitness-overview-mosaic:has(#shuttletrack-recovery-insights-content) .fitness-overview-left {
+              align-self: start;
+              height: auto;
+            }
+            .fitness-overview-mosaic:has(#shuttletrack-recovery-insights-content) .fitness-training-card {
+              flex: 0 0 auto;
+            }
+            .fitness-overview-mosaic:has(#shuttletrack-recovery-insights-content) .fitness-overview-bottom {
+              flex: 0 0 auto;
+            }
+          }
+
+          /* Injury list left, existing anatomical body map right. */
+          .fitness-overview-bottom .fitness-injury-card > div:last-child {
+            grid-template-columns: minmax(0, 1fr) minmax(95px, 35%) !important;
+            gap: 10px !important;
+            align-items: start !important;
+          }
+
+          .fitness-overview-bottom .fitness-injury-card > div:last-child > div:last-child {
+            min-width: 0 !important;
+            padding-left: 10px !important;
+            border-left: 1px solid var(--line, #E8EEF8) !important;
+            border-top: 0 !important;
+            padding-top: 0 !important;
+          }
+
+          .fitness-overview-bottom .fitness-injury-card > div:last-child > div:last-child > div {
+            max-width: 100%;
+          }
+
+          /* Responsive breakpoints use CSS viewport size, including when zoom
+             changes. Do not force 2 columns when cards become too narrow. */
+          @media (max-width: 1180px) {
+            .fitness-overview-mosaic {
+              grid-template-columns: minmax(0, 1fr);
+              align-items: start;
+            }
+            .fitness-overview-left,
+            .fitness-overview-right {
+              align-self: start;
+            }
+            .fitness-overview-left,
+            .fitness-overview-right {
+              gap: 12px;
+            }
+            .fitness-overview-left {
+              display: flex;
+              flex-direction: column;
+            }
+            .fitness-overview-left > .fitness-mobile-two-column {
+              gap: 12px;
+            }
+            .fitness-overview-mosaic .fitness-training-card {
+              flex: 0 0 auto;
+              height: auto !important;
+              min-height: 340px !important;
+              max-height: 650px !important;
+            }
+            .fitness-overview-bottom {
+              flex: 0 0 auto;
+            }
+            .fitness-overview-bottom .fitness-tests-card,
+            .fitness-overview-bottom .fitness-injury-card {
+              height: auto !important;
+            }
+          }
+
+          @media (max-width: 700px) {
+            .fitness-overview-bottom {
+              grid-template-columns: minmax(0, 1fr);
+            }
+            .fitness-overview-bottom .fitness-injury-card > div:last-child {
+              grid-template-columns: minmax(0, 1fr) minmax(95px, 35%) !important;
+            }
+          }
+
+          @media (max-width: 1180px) and (min-width: 701px) {
+            .fitness-overview-bottom .fitness-injury-card > div:last-child {
+              grid-template-columns: minmax(0, 1fr) minmax(95px, 35%) !important;
+            }
+          }
+
           .fitness-mobile-metrics,
           .fitness-mobile-metrics > *,
           .fitness-mobile-two-column,
@@ -10160,6 +10158,59 @@ export default function Fitness() {
                 }
               >
                 Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showFitnessAIPlanModal && !hasCoach && (
+        <div
+          className={styles.modalOverlay}
+          role="presentation"
+          onClick={event => {
+            if (event.target === event.currentTarget && !generatingFitnessAIPlan) setShowFitnessAIPlanModal(false)
+          }}
+        >
+          <div className={styles.modal} role="dialog" aria-modal="true" aria-labelledby="fitness-ai-modal-title" style={{ maxWidth: 560, width: 'min(92vw, 560px)', maxHeight: '90vh', overflowY: 'auto' }}>
+            <div className={styles.modalHead}>
+              <div id="fitness-ai-modal-title" className={styles.modalTitle}>✦ AI Personal Fitness Action Plan</div>
+              <button type="button" className={styles.modalClose} aria-label="Close AI fitness plan" onClick={() => setShowFitnessAIPlanModal(false)} disabled={generatingFitnessAIPlan}>×</button>
+            </div>
+            <p style={{ fontSize: 13, color: 'var(--text-muted, #8892A4)', lineHeight: 1.6, marginBottom: 14 }}>
+              Gemini can suggest a personal fitness plan using your saved Endurance, Speed, Strength, Agility and Recovery records. Review and edit the draft before saving.
+            </p>
+            <label className={styles.formLabel} htmlFor="fitness-ai-plan-notes">Training goals or notes (optional)</label>
+            <textarea
+              id="fitness-ai-plan-notes"
+              className={styles.formTextarea}
+              rows={4}
+              maxLength={800}
+              placeholder="e.g. Improve endurance with two short sessions a week. I prefer low-impact activities."
+              value={fitnessAIPlanNotes}
+              onChange={event => setFitnessAIPlanNotes(event.target.value)}
+              style={{ width: '100%', boxSizing: 'border-box', resize: 'vertical', marginBottom: 12 }}
+            />
+            <label className={styles.formLabel} htmlFor="fitness-ai-plan-tone">Plan style</label>
+            <select
+              id="fitness-ai-plan-tone"
+              className={styles.formSelect}
+              value={fitnessAIPlanTone}
+              onChange={event => setFitnessAIPlanTone(event.target.value)}
+              style={{ width: '100%' }}
+            >
+              <option value="practical">Practical</option>
+              <option value="beginner">Beginner-friendly</option>
+              <option value="concise">Short and simple</option>
+            </select>
+            {fitnessAIPlanError && <div role="alert" style={{ color: '#B91C1C', fontSize: 12, marginTop: 12 }}>{fitnessAIPlanError}</div>}
+            <p style={{ fontSize: 11, color: 'var(--text-muted, #8892A4)', marginTop: 12, lineHeight: 1.6 }}>
+              Up to 5 AI fitness-plan requests per day. Manual plans remain available. AI suggestions are not medical advice.
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 10, marginTop: 16 }}>
+              <button type="button" className={styles.btnOutline} onClick={() => setShowFitnessAIPlanModal(false)} disabled={generatingFitnessAIPlan}>Cancel</button>
+              <button type="button" className={styles.btnPrimary} onClick={generatePersonalFitnessPlan} disabled={generatingFitnessAIPlan || saving}>
+                {generatingFitnessAIPlan ? 'Generating...' : '✦ Generate Action Plan'}
               </button>
             </div>
           </div>

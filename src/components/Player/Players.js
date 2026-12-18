@@ -1,6 +1,6 @@
 import NotificationBell from "../Notifications/NotificationBell";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { QRCodeCanvas } from "qrcode.react";
 import { Html5Qrcode } from "html5-qrcode";
@@ -702,7 +702,7 @@ function ReportModal({ target, submitting, onClose, onSubmit }) {
   );
 }
 
-function PlayerDetail({ p, isPartner, onAddOpponent, onRemoveOpponent, onAddPartner, onCancelPartnerRequest, onRemovePartner, onAddFavourite, onRemoveFavourite, onReport }) {
+function PlayerDetail({ p, isPartner, onAddOpponent, onRemoveOpponent, onAddPartner, onCancelPartnerRequest, onRemovePartner, onAddFavourite, onRemoveFavourite, onReport, onChatPlayer }) {
   const streakColor = p.streak?.startsWith("W") ? "#16a34a" : "#DC2626";
   const [showVerificationDetails, setShowVerificationDetails] = useState(false);
   const [showPlayingVideos, setShowPlayingVideos] = useState(false);
@@ -1289,6 +1289,10 @@ function PlayerDetail({ p, isPartner, onAddOpponent, onRemoveOpponent, onAddPart
         <button type="button" className={styles.btnOutline} onClick={() => onAddFavourite(p)} style={{ width: "100%", color: "#1A5FFF", borderColor: "#BFDBFE", background: "#EFF6FF" }}>☆ Add to favourites</button>
       )}
 
+      <button type="button" className={styles.btnPrimary} onClick={() => onChatPlayer(p)} style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
+        <span aria-hidden="true">💬</span> Chat with player
+      </button>
+
       <button type="button" className={styles.btnOutline} onClick={() => onReport(p)} style={{ width: "100%", color: "#DC2626", borderColor: "#FECACA", background: "#FFF7F7" }}>Report player</button>
 
       {showPlayingVideos && (
@@ -1445,7 +1449,6 @@ function CoachDetail({
   onCancelClubRequest,
   onSaveReview,
 }) {
-  const [message, setMessage] = useState(coach.requestMessage || "");
   const [showReviewForm, setShowReviewForm] = useState(false);
   const [showAllReviews, setShowAllReviews] = useState(false);
   const [reviewRating, setReviewRating] = useState(coach.myReview?.rating || 0);
@@ -1474,7 +1477,6 @@ function CoachDetail({
   const myReview = coach.myReview || null;
 
   useEffect(() => {
-    setMessage(coach.requestMessage || "");
     setReviewRating(coach.myReview?.rating || 0);
     setReviewText(coach.myReview?.review_text || "");
     setShowReviewForm(false);
@@ -2150,9 +2152,8 @@ function CoachDetail({
       {(requestStatus === null || requestStatus === "rejected" || requestStatus === "cancelled" || requestStatus === "removed") && (
         <div className={styles.card}>
           <div className={styles.cardTitle}>Request this coach</div>
-          <div style={{ fontSize: 12, color: C.muted, marginBottom: 10 }}>Add a short message about your training goal. This is optional.</div>
-          <textarea className={styles.formInput} rows={4} placeholder="Example: I want to improve my footwork and match consistency." value={message} onChange={(event) => setMessage(event.target.value)} style={{ width: "100%", resize: "vertical", marginBottom: 10 }} />
-          <button className={styles.btnPrimary} style={{ width: "100%", opacity: coach.isAccepting ? 1 : 0.55 }} disabled={!coach.isAccepting} onClick={() => onRequest(coach, message)}>{coach.isAccepting ? requestButtonLabel : "Coach is not accepting players"}</button>
+          <div style={{ fontSize: 12, color: C.muted, marginBottom: 10 }}>Send a request with an optional message about your training goals.</div>
+          <button type="button" className={styles.btnPrimary} style={{ width: "100%", opacity: coach.isAccepting ? 1 : 0.55 }} disabled={!coach.isAccepting} onClick={() => onRequest(coach)}>{coach.isAccepting ? requestButtonLabel : "Coach is not accepting players"}</button>
         </div>
       )}
 
@@ -2188,6 +2189,7 @@ function normaliseSpecialties(value) {
 }
 
 export default function Players() {
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const notificationTab = searchParams.get("tab");
   const notificationCoachId = searchParams.get("coach");
@@ -2209,6 +2211,20 @@ export default function Players() {
 
   const [reportTarget, setReportTarget] = useState(null);
   const [submittingReport, setSubmittingReport] = useState(false);
+  const [incomingPartnerRequests, setIncomingPartnerRequests] = useState([]);
+  const [pendingOutgoingPartnerRequests, setPendingOutgoingPartnerRequests] = useState([]);
+  const [outgoingPartnerError, setOutgoingPartnerError] = useState("");
+  const [respondingPartnerId, setRespondingPartnerId] = useState(null);
+  const [incomingPartnerError, setIncomingPartnerError] = useState("");
+  const incomingPartnerSectionRef = useRef(null);
+  const [partnerRequestTarget, setPartnerRequestTarget] = useState(null);
+  const [partnerRequestMessage, setPartnerRequestMessage] = useState("");
+  const [sendingPartnerRequest, setSendingPartnerRequest] = useState(false);
+  const [partnerRequestError, setPartnerRequestError] = useState("");
+  const [coachRequestTarget, setCoachRequestTarget] = useState(null);
+  const [coachRequestMessage, setCoachRequestMessage] = useState("");
+  const [sendingCoachRequest, setSendingCoachRequest] = useState(false);
+  const [coachRequestError, setCoachRequestError] = useState("");
   const [currentUserId, setCurrentUserId] = useState("");
   const [currentPlayerMatchProfile, setCurrentPlayerMatchProfile] = useState({
     level: "",
@@ -2552,16 +2568,40 @@ export default function Players() {
       let outgoingPartnerRequests = [];
       let ownClubMemberships = [];
 
+      if (!user) {
+        setIncomingPartnerRequests([]);
+        setPendingOutgoingPartnerRequests([]);
+      }
       if (user) {
-        const [connectionResult, relationshipResult, partnerRequestResult, clubMembershipResult] = await Promise.all([
+        const [connectionResult, relationshipResult, partnerRequestResult, incomingPartnerResult, clubMembershipResult] = await Promise.all([
           supabase.from("player_connections").select("*").eq("user_id", user.id),
           supabase.from("coach_player_relationships").select("*").eq("player_user_id", user.id),
           supabase.from("player_partner_requests").select("*").eq("requester_user_id", user.id),
+          supabase.from("player_partner_requests").select("*").eq("recipient_user_id", user.id).eq("status", "pending").order("created_at", { ascending: false }),
           supabase.from("club_members").select("*").eq("user_id", user.id),
         ]);
         if (connectionResult.error) console.error("Failed to load player connections:", connectionResult.error); else connectionData = connectionResult.data || [];
         if (relationshipResult.error) console.error("Failed to load coach relationships:", relationshipResult.error); else coachRelationshipData = relationshipResult.data || [];
-        if (partnerRequestResult.error) console.error("Failed to load partner requests:", partnerRequestResult.error); else outgoingPartnerRequests = partnerRequestResult.data || [];
+        if (partnerRequestResult.error) {
+          console.error("Failed to load partner requests:", partnerRequestResult.error);
+          setPendingOutgoingPartnerRequests([]);
+          setOutgoingPartnerError(partnerRequestResult.error.message || "Unable to load outgoing partner requests.");
+        } else {
+          setOutgoingPartnerError("");
+          outgoingPartnerRequests = partnerRequestResult.data || [];
+          setPendingOutgoingPartnerRequests(
+            outgoingPartnerRequests
+              .filter(request => request.status === "pending")
+              .sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0))
+          );
+        }
+        if (incomingPartnerResult.error) {
+          console.error("Failed to load incoming partner requests:", incomingPartnerResult.error);
+          setIncomingPartnerError(incomingPartnerResult.error.message || "Unable to load incoming partner requests.");
+        } else {
+          setIncomingPartnerRequests(incomingPartnerResult.data || []);
+          setIncomingPartnerError("");
+        }
         if (clubMembershipResult.error) console.error("Failed to load club memberships:", clubMembershipResult.error); else ownClubMemberships = clubMembershipResult.data || [];
       }
 
@@ -3305,6 +3345,18 @@ export default function Players() {
   }, []);
 
   useEffect(() => {
+    const isPartnerRequestLink = searchParams.get("requests") === "partner";
+    if (!isPartnerRequestLink || loading) return;
+    setTab("all");
+    setSelected(null);
+    setSelectedCoach(null);
+    setShowMobilePlayerDetail(false);
+    window.requestAnimationFrame(() => {
+      incomingPartnerSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }, [searchParams, loading]);
+
+  useEffect(() => {
     if (notificationTab !== "coach") return;
     setTab("coach");
     setSelected(null);
@@ -3373,6 +3425,7 @@ export default function Players() {
       .channel(`players-privacy-${Date.now()}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "player_profiles" }, () => fetchData())
       .on("postgres_changes", { event: "*", schema: "public", table: "coach_player_relationships", filter: currentUserId ? `player_user_id=eq.${currentUserId}` : undefined }, () => fetchData())
+      .on("postgres_changes", { event: "*", schema: "public", table: "player_partner_requests", filter: currentUserId ? `recipient_user_id=eq.${currentUserId}` : undefined }, () => fetchData())
       .on("postgres_changes", { event: "*", schema: "public", table: "coach_profiles" }, () => fetchData())
       .on("postgres_changes", { event: "UPDATE", schema: "public", table: "app_users" }, () => fetchData())
       .subscribe();
@@ -3585,13 +3638,57 @@ export default function Players() {
     }
   }
 
+  function openPartnerRequest(player) {
+    setPartnerRequestTarget(player);
+    setPartnerRequestMessage("");
+    setPartnerRequestError("");
+  }
+
+  function closePartnerRequest() {
+    if (sendingPartnerRequest) return;
+    setPartnerRequestTarget(null);
+    setPartnerRequestMessage("");
+    setPartnerRequestError("");
+  }
+
+  async function submitPartnerRequest(event) {
+    event.preventDefault();
+    if (!partnerRequestTarget || sendingPartnerRequest) return;
+    setSendingPartnerRequest(true);
+    setPartnerRequestError("");
+    try {
+      const success = await requestPartner(partnerRequestTarget, partnerRequestMessage);
+      if (success) {
+        setPartnerRequestTarget(null);
+        setPartnerRequestMessage("");
+      } else {
+        setPartnerRequestError("Unable to send request. Check the player account and try again.");
+      }
+    } catch (error) {
+      setPartnerRequestError(error?.message || "Unable to send partner request.");
+    } finally {
+      setSendingPartnerRequest(false);
+    }
+  }
+
+  function chatWithPlayer(player) {
+    if (!player?.userId) {
+      alert("This player is not linked to a registered ShuttleTrack account.");
+      return;
+    }
+    // Messages opens or resumes a direct chat for this registered user.
+    navigate(`/messages?user=${encodeURIComponent(player.userId)}`);
+  }
+
   async function requestPartner(player, message = "") {
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) return alert("Please log in first.");
-    if (!player.userId) return alert("This public player is not linked to a registered account, so a partner request cannot be sent.");
-    if (player.userId === user.id) return alert("You cannot send a partner request to yourself.");
-    const { data: ownProfile } = await supabase.from("player_profiles").select("display_name").eq("user_id", user.id).maybeSingle();
-    const { error } = await supabase.from("player_partner_requests").upsert({
+    const { data: { user }, error: authError } = await supabase.auth.getUser();
+    if (authError || !user) throw new Error("Please log in first.");
+    if (!player?.userId) throw new Error("This public player is not linked to a registered account, so a partner request cannot be sent.");
+    if (player.userId === user.id) throw new Error("You cannot send a partner request to yourself.");
+
+    const { data: ownProfile } = await supabase.from("player_profiles")
+      .select("display_name").eq("user_id", user.id).maybeSingle();
+    const { error: requestError } = await supabase.from("player_partner_requests").upsert({
       requester_user_id: user.id,
       recipient_user_id: player.userId,
       requester_name: ownProfile?.display_name || user.user_metadata?.display_name || "A player",
@@ -3600,12 +3697,64 @@ export default function Players() {
       status: "pending",
       responded_at: null,
     }, { onConflict: "requester_user_id,recipient_user_id" });
-    if (error) {
-      console.error("Failed to send partner request:", error);
-      return alert(error.message || "Failed to send partner request.");
+    if (requestError) throw requestError;
+
+    // The request is saved before the chat card is sent. If the chat delivery
+    // fails, clearly report that the request itself was still successful.
+    try {
+      const { data: conversationId, error: openError } = await supabase.rpc("st_open_dm", { p_other: player.userId });
+      if (openError) throw openError;
+      const { error: chatError } = await supabase.rpc("st_send_dm", {
+        p_conversation: conversationId,
+        p_body: message.trim() || "Partner request from ShuttleTrack Players",
+        p_kind: "invitation",
+        p_invite_type: "partner",
+        p_reference: null,
+      });
+      if (chatError) throw chatError;
+      await fetchData();
+      alert("Partner request sent. The player can accept or decline it in Messages.");
+    } catch (chatError) {
+      console.error("Partner request saved but chat invitation failed:", chatError);
+      await fetchData();
+      alert("Partner request was saved, but the chat invitation could not be delivered: " + (chatError?.message || "Unknown error"));
     }
-    await fetchData();
-    alert("Partner request sent.");
+    return true;
+  }
+
+  async function respondToIncomingPartnerRequest(request, nextStatus) {
+    if (respondingPartnerId) return;
+    setIncomingPartnerError("");
+    setRespondingPartnerId(request.id);
+    try {
+      const { data: { user }, error: authError } = await supabase.auth.getUser();
+      if (authError || !user?.id) throw new Error("Please log in again.");
+      const { data, error } = await supabase
+        .from("player_partner_requests")
+        .update({ status: nextStatus, responded_at: new Date().toISOString() })
+        .eq("id", request.id)
+        .eq("recipient_user_id", user.id)
+        .eq("status", "pending")
+        .select("id");
+      if (error) throw error;
+      if (!data?.length) throw new Error("This request is no longer pending. Refresh the page.");
+      await fetchData();
+    } catch (error) {
+      console.error("Partner request response failed:", error);
+      setIncomingPartnerError(error?.message || "Unable to update partner request.");
+    } finally {
+      setRespondingPartnerId(null);
+    }
+  }
+
+  function viewIncomingPartnerProfile(request) {
+    const player = players.find(item => String(item.userId || "") === String(request.requester_user_id));
+    if (!player) {
+      setIncomingPartnerError("This player profile is private or unavailable.");
+      return;
+    }
+    setIncomingPartnerError("");
+    openPlayerDetail(player);
   }
 
   async function cancelPartnerRequest(player) {
@@ -3643,24 +3792,52 @@ export default function Players() {
     }
   }
 
-  async function requestCoach(coach, message) {
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) return alert("Please log in first.");
-    if (coach.userId === user.id) return alert("You cannot request yourself as a coach.");
-    const { data: ownPlayerProfile, error: playerProfileError } = await supabase.from("player_profiles").select("id").eq("user_id", user.id).maybeSingle();
-    if (playerProfileError) {
-      console.error("Failed to verify player profile:", playerProfileError);
-      return alert(playerProfileError.message || "Unable to verify your player profile.");
-    }
-    if (!ownPlayerProfile) return alert("A player profile is required before requesting a coach.");
-    if (!coach.isAccepting) return alert("This coach is not accepting players right now.");
-    const { error } = await supabase.rpc("request_coach_with_notification", { target_coach_user_id: coach.userId, request_message: message.trim() || null });
-    if (error) {
+  function openCoachRequest(coach) {
+    if (!coach?.isAccepting) return;
+    setCoachRequestTarget(coach);
+    setCoachRequestMessage("");
+    setCoachRequestError("");
+  }
+
+  function closeCoachRequest() {
+    if (sendingCoachRequest) return;
+    setCoachRequestTarget(null);
+    setCoachRequestMessage("");
+    setCoachRequestError("");
+  }
+
+  async function submitCoachRequest(event) {
+    event.preventDefault();
+    if (!coachRequestTarget || sendingCoachRequest) return;
+    setSendingCoachRequest(true);
+    setCoachRequestError("");
+    try {
+      const { data: { user }, error: authError } = await supabase.auth.getUser();
+      if (authError || !user) throw new Error("Please log in first.");
+      if (coachRequestTarget.userId === user.id) throw new Error("You cannot request yourself as a coach.");
+      if (!coachRequestTarget.isAccepting) throw new Error("This coach is not accepting players right now.");
+
+      const { data: ownPlayerProfile, error: profileError } = await supabase
+        .from("player_profiles").select("id").eq("user_id", user.id).maybeSingle();
+      if (profileError) throw profileError;
+      if (!ownPlayerProfile) throw new Error("A player profile is required before requesting a coach.");
+
+      const { error } = await supabase.rpc("request_coach_with_notification", {
+        target_coach_user_id: coachRequestTarget.userId,
+        request_message: coachRequestMessage.trim() || null,
+      });
+      if (error) throw error;
+
+      setCoachRequestTarget(null);
+      setCoachRequestMessage("");
+      await fetchData();
+      alert("Coach request sent.");
+    } catch (error) {
       console.error("Failed to request coach:", error);
-      return alert(error.message || "Failed to send coach request.");
+      setCoachRequestError(error?.message || "Failed to send coach request.");
+    } finally {
+      setSendingCoachRequest(false);
     }
-    await fetchData();
-    alert("Coach request sent.");
   }
 
   async function respondToIncomingCoachRequest(coach, nextStatus) {
@@ -4172,6 +4349,78 @@ export default function Players() {
         </div>
       </div>
 
+      {(tab === "all" || tab === "partner") && (
+        <section ref={incomingPartnerSectionRef} id="incoming-partner-requests" className={styles.card} style={{ marginBottom: 16, scrollMarginTop: 24 }}>
+          <div className={styles.cardTitle}>Partner Requests ({incomingPartnerRequests.length + pendingOutgoingPartnerRequests.length})</div>
+          <div style={{ fontSize: 12, color: C.muted, marginBottom: 12 }}>Review incoming requests and track requests you've sent.</div>
+          {incomingPartnerRequests.length === 0 && pendingOutgoingPartnerRequests.length === 0 && !incomingPartnerError && !outgoingPartnerError && (
+            <div style={{ padding: 12, color: C.muted, fontSize: 12 }}>No pending partner requests.</div>
+          )}
+          {incomingPartnerRequests.length > 0 && (
+            <div style={{ fontSize: 12, fontWeight: 800, color: C.text, marginBottom: 10 }}>Received ({incomingPartnerRequests.length})</div>
+          )}
+          {incomingPartnerError && <div role="alert" style={{ marginBottom: 12, padding: 10, borderRadius: 10, color: "#B91C1C", background: "#FEF2F2" }}>{incomingPartnerError}</div>}
+          {incomingPartnerRequests.map(request => {
+            const highlighted = String(searchParams.get("request") || "") === String(request.id) || String(searchParams.get("requester") || "") === String(request.requester_user_id);
+            return (
+              <div key={request.id} style={{ border: highlighted ? "2px solid #1A5FFF" : `1px solid ${C.line}`, borderRadius: 12, padding: 14, marginBottom: 10, background: highlighted ? C.soft : C.card }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <div style={{ flex: 1, minWidth: 130 }}>
+                    <div style={{ color: C.text, fontSize: 14, fontWeight: 800 }}>{request.requester_name || "A player"}</div>
+                    <div style={{ color: C.muted, fontSize: 11 }}>Wants to connect as your badminton partner</div>
+                  </div>
+                  <button type="button" className={styles.btnOutline} onClick={() => viewIncomingPartnerProfile(request)}>View Profile</button>
+                  <button type="button" className={styles.btnOutline} disabled={Boolean(respondingPartnerId)} onClick={() => respondToIncomingPartnerRequest(request, "rejected")}>Decline</button>
+                  <button type="button" className={styles.btnPrimary} disabled={Boolean(respondingPartnerId)} onClick={() => respondToIncomingPartnerRequest(request, "accepted")}>{respondingPartnerId === request.id ? "Saving..." : "Accept"}</button>
+                </div>
+                {request.message && <div style={{ marginTop: 10, padding: 11, borderRadius: 9, background: C.soft, color: C.text, fontSize: 12, lineHeight: 1.6, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}><strong>Message:</strong> {request.message}</div>}
+              </div>
+            );
+          })}
+          <div id="outgoing-partner-requests" style={{ scrollMarginTop: 24 }}>
+            {pendingOutgoingPartnerRequests.length > 0 && (
+              <div style={{ fontSize: 12, fontWeight: 800, color: C.text, marginTop: incomingPartnerRequests.length > 0 ? 18 : 0, marginBottom: 10 }}>Sent · Pending ({pendingOutgoingPartnerRequests.length})</div>
+            )}
+          </div>
+          {outgoingPartnerError && <div role="alert" style={{ marginBottom: 12, padding: 10, borderRadius: 10, color: "#B91C1C", background: "#FEF2F2" }}>{outgoingPartnerError}</div>}
+          {pendingOutgoingPartnerRequests.map(request => {
+            const recipient = players.find(player =>
+              String(player.userId || "") === String(request.recipient_user_id)
+            );
+            const recipientName = recipient?.name || request.recipient_name || "Player";
+            return (
+              <div key={request.id} style={{ border: `1px solid ${C.line}`, borderRadius: 12, padding: 14, marginBottom: 10, background: C.card }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <div style={{ flex: 1, minWidth: 140 }}>
+                    <div style={{ color: C.text, fontSize: 14, fontWeight: 800 }}>{recipientName}</div>
+                    <div style={{ color: C.muted, fontSize: 11, marginTop: 3 }}>
+                      Sent {request.created_at ? new Date(request.created_at).toLocaleDateString("en-MY", { day: "numeric", month: "short", year: "numeric" }) : "recently"}
+                    </div>
+                  </div>
+                  <span className={styles.badgeAmber}>Pending</span>
+                  {recipient && (
+                    <button type="button" className={styles.btnOutline} onClick={() => openPlayerDetail(recipient)}>View Profile</button>
+                  )}
+                  <button
+                    type="button"
+                    className={styles.btnOutline}
+                    style={{ color: "#DC2626", borderColor: "#FECACA", background: "#FEF2F2" }}
+                    onClick={() => cancelPartnerRequest(recipient || { id: request.recipient_user_id, userId: request.recipient_user_id, name: recipientName })}
+                  >
+                    Cancel Request
+                  </button>
+                </div>
+                {request.message && (
+                  <div style={{ marginTop: 10, padding: 11, borderRadius: 9, background: C.soft, color: C.text, fontSize: 12, lineHeight: 1.6, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                    <strong>Your message:</strong> {request.message}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </section>
+      )}
+
       {tab !== "partner" && tab !== "coach" && (
         <div className={styles.g2}>
           <div>
@@ -4251,12 +4500,13 @@ export default function Players() {
                 isPartner={selected.isPartner}
                 onAddOpponent={(player) => { addConnection(player, "opponent"); setTab("opp"); }}
                 onRemoveOpponent={(player) => { removeConnection(player, "opponent"); setTab("all"); }}
-                onAddPartner={(player) => requestPartner(player)}
+                onAddPartner={openPartnerRequest}
                 onCancelPartnerRequest={cancelPartnerRequest}
                 onRemovePartner={(player) => removeConnection(player, "partner")}
                 onAddFavourite={(player) => addConnection(player, "favourite")}
                 onRemoveFavourite={(player) => removeConnection(player, "favourite")}
                 onReport={openPlayerReport}
+                onChatPlayer={chatWithPlayer}
               />
             )}
           </div>
@@ -4390,7 +4640,7 @@ export default function Players() {
                       }}
                       onClick={(event) => {
                         event.stopPropagation();
-                        requestPartner(player);
+                        openPartnerRequest(player);
                       }}
                     >
                       Request
@@ -4437,7 +4687,7 @@ export default function Players() {
             {!selectedCoach ? <div className={styles.card} style={{ height: 200, display: "flex", alignItems: "center", justifyContent: "center", color: C.muted }}>Select a coach</div> : <CoachDetail
                 key={`${selectedCoach.id}-${selectedCoach.requestStatus}-${selectedCoach.reviewCount}-${selectedCoach.myReview?.updated_at || ""}`}
                 coach={selectedCoach}
-                onRequest={requestCoach}
+                onRequest={openCoachRequest}
                 onCancel={cancelCoachRelationship}
                 onAcceptIncoming={acceptIncomingCoachRequest}
                 onDeclineIncoming={declineIncomingCoachRequest}
@@ -4531,7 +4781,7 @@ export default function Players() {
                   removeConnection(player, "opponent");
                   setTab("all");
                 }}
-                onAddPartner={(player) => requestPartner(player)}
+                onAddPartner={openPartnerRequest}
                 onCancelPartnerRequest={cancelPartnerRequest}
                 onRemovePartner={(player) =>
                   removeConnection(player, "partner")
@@ -4543,6 +4793,7 @@ export default function Players() {
                   removeConnection(player, "favourite")
                 }
                 onReport={openPlayerReport}
+                onChatPlayer={chatWithPlayer}
               />
             </div>
           </div>
@@ -4621,7 +4872,7 @@ export default function Players() {
               <CoachDetail
                 key={`mobile-${selectedCoach.id}-${selectedCoach.requestStatus}`}
                 coach={selectedCoach}
-                onRequest={requestCoach}
+                onRequest={openCoachRequest}
                 onCancel={cancelCoachRelationship}
                 onAcceptIncoming={acceptIncomingCoachRequest}
                 onDeclineIncoming={declineIncomingCoachRequest}
@@ -4672,6 +4923,94 @@ export default function Players() {
             {scanError && <div style={{ marginTop: 12, padding: 12, borderRadius: 11, background: "#FEF2F2", border: "1px solid #FECACA", color: "#B91C1C", fontSize: 12, lineHeight: 1.5 }}>{scanError}</div>}
             <div style={{ marginTop: 12, padding: 12, borderRadius: 11, background: C.soft, color: C.muted, fontSize: 11, lineHeight: 1.6 }}>This scanner accepts player QR codes and coach QR codes. Chrome must have camera permission enabled.</div>
           </div>
+        </div>
+      )}
+
+      {partnerRequestTarget && (
+        <div
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closePartnerRequest();
+          }}
+          style={{ position: "fixed", inset: 0, zIndex: 3800, background: "rgba(13, 27, 62, 0.5)", display: "flex", alignItems: "center", justifyContent: "center", padding: 18 }}
+        >
+          <form
+            onSubmit={submitPartnerRequest}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="partner-request-dialog-title"
+            style={{ width: "min(520px, 100%)", maxHeight: "90vh", overflowY: "auto", background: C.card, border: `1px solid ${C.line}`, borderRadius: 18, padding: 20, boxShadow: "0 24px 60px rgba(13,27,62,0.28)" }}
+          >
+            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, marginBottom: 16 }}>
+              <div>
+                <div id="partner-request-dialog-title" style={{ fontSize: 18, fontWeight: 800, color: C.text }}>Request Partner</div>
+                <div style={{ marginTop: 5, color: C.muted, fontSize: 12 }}>Send a partner request to {partnerRequestTarget.name}.</div>
+              </div>
+              <button type="button" aria-label="Close partner request" onClick={closePartnerRequest} disabled={sendingPartnerRequest} style={{ width: 32, height: 32, borderRadius: 999, border: `1px solid ${C.line}`, background: C.card, color: C.muted, cursor: "pointer", fontSize: 18 }}>×</button>
+            </div>
+            <label htmlFor="partner-request-message" style={{ display: "block", fontSize: 12, color: C.text, fontWeight: 700, marginBottom: 7 }}>Message (optional)</label>
+            <textarea
+              id="partner-request-message"
+              className={styles.formInput}
+              rows={4}
+              maxLength={500}
+              value={partnerRequestMessage}
+              onChange={(event) => setPartnerRequestMessage(event.target.value)}
+              disabled={sendingPartnerRequest}
+              placeholder="Hi! Would you like to train or play badminton together?"
+              style={{ width: "100%", boxSizing: "border-box", resize: "vertical", fontFamily: "inherit" }}
+            />
+            <div style={{ textAlign: "right", fontSize: 11, color: C.muted, marginTop: 5 }}>{partnerRequestMessage.length}/500</div>
+            {partnerRequestError && <div role="alert" style={{ marginTop: 12, padding: 10, borderRadius: 9, background: "#FEF2F2", color: "#B91C1C", fontSize: 12 }}>{partnerRequestError}</div>}
+            <div style={{ marginTop: 18, display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className={styles.btnOutline} disabled={sendingPartnerRequest} onClick={closePartnerRequest}>Cancel</button>
+              <button type="submit" className={styles.btnPrimary} disabled={sendingPartnerRequest}>{sendingPartnerRequest ? "Sending..." : "Send Request"}</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {coachRequestTarget && (
+        <div
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeCoachRequest();
+          }}
+          style={{ position: "fixed", inset: 0, zIndex: 3900, background: "rgba(13, 27, 62, 0.5)", display: "flex", alignItems: "center", justifyContent: "center", padding: 18 }}
+        >
+          <form
+            onSubmit={submitCoachRequest}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="coach-request-dialog-title"
+            style={{ width: "min(520px, 100%)", maxHeight: "90vh", overflowY: "auto", background: C.card, border: `1px solid ${C.line}`, borderRadius: 18, padding: 20, boxShadow: "0 24px 60px rgba(13,27,62,0.28)" }}
+          >
+            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, marginBottom: 16 }}>
+              <div>
+                <div id="coach-request-dialog-title" style={{ fontSize: 18, fontWeight: 800, color: C.text }}>Request Coach</div>
+                <div style={{ marginTop: 5, color: C.muted, fontSize: 12 }}>Send a coaching request to {coachRequestTarget.name}.</div>
+              </div>
+              <button type="button" aria-label="Close coach request" onClick={closeCoachRequest} disabled={sendingCoachRequest} style={{ width: 32, height: 32, borderRadius: 999, border: `1px solid ${C.line}`, background: C.card, color: C.muted, cursor: "pointer", fontSize: 18 }}>×</button>
+            </div>
+            <label htmlFor="coach-request-message" style={{ display: "block", fontSize: 12, color: C.text, fontWeight: 700, marginBottom: 7 }}>Message (optional)</label>
+            <textarea
+              id="coach-request-message"
+              className={styles.formInput}
+              rows={4}
+              maxLength={500}
+              value={coachRequestMessage}
+              onChange={(event) => setCoachRequestMessage(event.target.value)}
+              disabled={sendingCoachRequest}
+              placeholder="Hi Coach! I'd like help improving my footwork and match consistency."
+              style={{ width: "100%", boxSizing: "border-box", resize: "vertical", fontFamily: "inherit" }}
+            />
+            <div style={{ textAlign: "right", fontSize: 11, color: C.muted, marginTop: 5 }}>{coachRequestMessage.length}/500</div>
+            {coachRequestError && <div role="alert" style={{ marginTop: 12, padding: 10, borderRadius: 9, background: "#FEF2F2", color: "#B91C1C", fontSize: 12 }}>{coachRequestError}</div>}
+            <div style={{ marginTop: 18, display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className={styles.btnOutline} disabled={sendingCoachRequest} onClick={closeCoachRequest}>Cancel</button>
+              <button type="submit" className={styles.btnPrimary} disabled={sendingCoachRequest}>{sendingCoachRequest ? "Sending..." : "Send Request"}</button>
+            </div>
+          </form>
         </div>
       )}
 

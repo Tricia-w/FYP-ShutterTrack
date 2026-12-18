@@ -122,6 +122,7 @@ export default function VerifySkill() {
   const [request, setRequest] = useState(null);
 
   const [playerName, setPlayerName] = useState("Player");
+  const [playerSkillDescription, setPlayerSkillDescription] = useState("");
 
   const [currentUserId, setCurrentUserId] = useState("");
 
@@ -219,6 +220,18 @@ export default function VerifySkill() {
         }
         if (profileRow?.display_name) {
           setPlayerName(profileRow.display_name);
+        }
+        // The description is optional and must not block skill verification.
+        const { data: descriptionRow, error: descriptionError } = await supabase
+          .from("player_profiles")
+          .select("skill_assessment_description")
+          .eq("id", requestRow.player_profile_id)
+          .maybeSingle();
+        if (descriptionError) {
+          console.warn("Could not load optional self-assessment description:", descriptionError);
+          setPlayerSkillDescription("");
+        } else {
+          setPlayerSkillDescription(String(descriptionRow?.skill_assessment_description || "").trim());
         }
       }
       const [
@@ -655,15 +668,34 @@ export default function VerifySkill() {
                 .
               </div>
             </div>
-            <span
-              className={
-                alreadyVerified
-                  ? styles.badgeGreen
-                  : styles.badgeBlue
-              }
-            >
-              {alreadyVerified ? "Submitted" : "Pending"}
-            </span>
+            <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 7, flexShrink: 0 }}>
+              <button
+                type="button"
+                aria-label="Close skill verification"
+                title="Close"
+                onClick={handleBackToSystem}
+                style={{
+                  width: 30,
+                  height: 30,
+                  borderRadius: 9,
+                  border: `1px solid ${C.line}`,
+                  background: C.card,
+                  color: C.text,
+                  cursor: "pointer",
+                  display: "grid",
+                  placeItems: "center",
+                  fontSize: 20,
+                  lineHeight: 1,
+                }}
+              >
+                ×
+              </button>
+              <span
+                className={alreadyVerified ? styles.badgeGreen : styles.badgeBlue}
+              >
+                {alreadyVerified ? "Submitted" : "Pending"}
+              </span>
+            </div>
           </div>
           {!isOwner && (
             <div
@@ -794,22 +826,21 @@ export default function VerifySkill() {
             </div>
           ) : (
             <>
-              <div
-                style={{
-                  padding: "9px 12px",
-                  borderRadius: 12,
-                  background:
-                    "color-mix(in srgb, #7C3AED 7%, var(--card, #FFFFFF))",
-                  border:
-                    "1px solid color-mix(in srgb, #7C3AED 16%, var(--line, #EEF1F8))",
-                  color: C.muted,
-                  fontSize: 11,
-                  lineHeight: 1.6,
-                  marginBottom: 12,
-                }}
-              >
-                Blue shows the player&apos;s score. Drag each slider to give your own 1–100 rating. Your rating is stored separately.
-              </div>
+              {!isOwner && playerSkillDescription && (
+                <div style={{ marginBottom: 14, padding: "13px 14px", borderRadius: 12,
+                  border: `1px solid ${C.line}`, background: C.soft }}>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: C.text, marginBottom: 6 }}>
+                    Player&apos;s self-assessment description
+                  </div>
+                  <div style={{ fontSize: 13, color: C.text, lineHeight: 1.65,
+                    whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                    {playerSkillDescription}
+                  </div>
+                  <div style={{ fontSize: 11, color: C.muted, marginTop: 7 }}>
+                    Written or reviewed by the player · Read-only · Not independently verified
+                  </div>
+                </div>
+              )}
               <div className={styles.formLabel}>Your skill assessment</div>
               <div
                 style={{

@@ -4412,6 +4412,33 @@ export default function Clubs() {
     }
   }
 
+  // Chat is a secondary notification channel. Club membership remains authoritative.
+  async function sendClubChat(recipientId, membershipId, club, action = 'invite') {
+    if (!recipientId || !membershipId || !club?.id) return;
+    const { data: opened, error: openError } = await supabase.rpc('st_open_dm', { p_other: recipientId });
+    if (openError) throw openError;
+    const conversationId = typeof opened === 'string' ? opened : opened?.id || opened?.conversation_id;
+    if (!conversationId) throw new Error('Could not open the club chat.');
+    const marker = action === 'invite'
+      ? `[[st-club-invite:${club.id}:${membershipId}]]`
+      : `[[st-club-update:${club.id}:${membershipId}:${action}]]`;
+    // Prevent duplicate invitation cards on retries and from previously completed sends.
+    if (action === 'invite') {
+      const { data: existing, error: readError } = await supabase.from('st_direct_messages')
+        .select('id,body').eq('conversation_id', conversationId).order('created_at', { ascending: false }).limit(250);
+      if (readError) throw readError;
+      if ((existing || []).some(m => (m.body || '').includes(marker))) return;
+    }
+    const name = club.shortName || club.name || 'the club';
+    const body = action === 'invite'
+      ? `You have been invited to join ${name}.\n${marker}`
+      : `Club invitation to ${name} ${action === 'accept' ? 'accepted' : 'declined'}.\n${marker}`;
+    const { error: sendError } = await supabase.rpc('st_send_dm', {
+      p_conversation: conversationId, p_body: body, p_kind: 'text', p_invite_type: null, p_reference: null,
+    });
+    if (sendError) throw sendError;
+  }
+
   async function invitePlayerToClub(player) {
     if (!ownedClub?.id || !player?.user_id) return;
 
@@ -4433,8 +4460,21 @@ export default function Clubs() {
         actionUrl: `/clubs?clubInvite=${encodeURIComponent(ownedClub.id)}&notice=${Date.now()}`,
       });
 
+      // The invitation is already saved. A chat failure must not undo it.
+      let chatWarning = '';
+      const { data: membership, error: membershipError } = await supabase.from('club_members')
+        .select('id').eq('club_id', ownedClub.id).eq('user_id', player.user_id)
+        .eq('status', 'pending').eq('request_type', 'invite').maybeSingle();
+      if (membershipError) chatWarning = membershipError.message;
+      else if (!membership?.id) chatWarning = 'Saved club invitation not visible for chat linking.';
+      else {
+        try { await sendClubChat(player.user_id, membership.id, ownedClub); }
+        catch (chatError) { console.warn('Club invitation saved but chat failed:', chatError); chatWarning = chatError.message; }
+      }
       await fetchClubs();
-      alert(`Invitation sent to ${player.display_name || "player"}.`);
+      alert(chatWarning
+        ? `Club invitation saved for ${player.display_name || 'player'}, but the chat card could not be delivered: ${chatWarning}`
+        : `Invitation sent to ${player.display_name || 'player'} in Clubs and Messages.`);
     } catch (error) {
       console.error("Failed to invite player:", error);
       alert(error.message || "Failed to send club invitation.");
@@ -4512,6 +4552,12 @@ export default function Clubs() {
         actionUrl: "/clubs",
       });
 
+      try {
+        await sendClubChat(club.ownerId, club.membershipId, club, status === 'accepted' ? 'accept' : 'decline');
+      } catch (chatError) {
+        console.warn('Club response saved, but chat update failed:', chatError);
+        alert(`Club response saved, but its chat update failed: ${chatError.message}`);
+      }
       await fetchClubs();
     } catch (error) {
       alert(error.message || "Failed to update club invitation.");

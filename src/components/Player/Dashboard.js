@@ -180,7 +180,7 @@ const formatNotificationTime = value => {
 const getNotificationRoute = notification => {
   const rawUrl = String(notification?.action_url || '').trim()
   
-  const type = String(notification?.type || '').trim().toLowerCase()
+  const type = String(notification?.source_type || notification?.type || '').trim().toLowerCase()
   // This app uses routes such as /players, /performance and /fitness.
   // Older notification triggers stored /player/... routes, so normalise them.
 
@@ -253,6 +253,11 @@ export default function Dashboard() {
   const [schedule, setSchedule] = useState([])
 
   const [notifications, setNotifications] = useState([])
+  const [notificationLoadError, setNotificationLoadError] = useState('')
+  const [incomingPartnerRequests, setIncomingPartnerRequests] = useState([])
+  const [partnerRequestLoadError, setPartnerRequestLoadError] = useState('')
+  const [respondingPartnerRequestId, setRespondingPartnerRequestId] = useState(null)
+  const notificationFetchSequenceRef = useRef(0)
 
   const [showNotifications, setShowNotifications] = useState(false)
 
@@ -377,24 +382,85 @@ export default function Dashboard() {
   }, [user])
 
   const fetchNotifications = useCallback(async () => {
-    const authUser = await getCurrentAuthUser()
+    // The dashboard has its own bell. Read from the signed-in Supabase account,
+    // regardless of whether the shared Players notification bell is mounted.
+    const sequence = ++notificationFetchSequenceRef.current
+    const { data: authData, error: authError } = await supabase.auth.getUser()
+    const authUser = authData?.user
 
-    if (!authUser) return
-
-    const { data, error } = await supabase
-      .from('notifications')
-      .select('*')
-      .eq('user_id', authUser.id)
-      .order('created_at', { ascending: false })
-      .limit(8)
-
-    if (error) {
-      console.log('Fetch notifications error:', error)
+    if (sequence !== notificationFetchSequenceRef.current) return
+    if (authError || !authUser?.id) {
+      setIncomingPartnerRequests([])
+      setNotifications([])
+      setNotificationLoadError(authError?.message || 'Please log in to view notifications.')
       return
     }
 
+    // Keep history visible, even if newer schedule and training notifications
+    // pushed an older accepted/declined partner request below the first 8.
+    const [notificationResult, partnerRequestResult] = await Promise.all([
+      supabase.from('notifications')
+        .select('*')
+        .eq('user_id', authUser.id)
+        .order('created_at', { ascending: false })
+        .limit(100),
+      supabase.from('player_partner_requests')
+        .select('id, requester_user_id, requester_name, recipient_user_id, message, created_at, status')
+        .eq('recipient_user_id', authUser.id)
+        .eq('status', 'pending')
+        .order('created_at', { ascending: false }),
+    ])
+    const { data, error } = notificationResult
+
+    if (sequence !== notificationFetchSequenceRef.current) return
+    if (error) {
+      console.error('Dashboard notification load error:', error)
+      setNotificationLoadError(error.message || 'Could not load notifications.')
+      return
+    }
+
+    setNotificationLoadError('')
     setNotifications(data || [])
-  }, [getCurrentAuthUser])
+    if (partnerRequestResult.error) {
+      console.error('Dashboard incoming partner requests error:', partnerRequestResult.error)
+      setPartnerRequestLoadError(partnerRequestResult.error.message || 'Unable to load partner requests.')
+    } else {
+      setPartnerRequestLoadError('')
+      setIncomingPartnerRequests(partnerRequestResult.data || [])
+    }
+  }, [])
+
+  // Respond using the same pending request row that the Players page reads.
+  const respondToDashboardPartnerRequest = async (request, nextStatus) => {
+    if (respondingPartnerRequestId) return
+    const { data: authData } = await supabase.auth.getUser()
+    const uid = authData?.user?.id
+    if (!uid) {
+      setPartnerRequestLoadError('Please log in again to respond.')
+      return
+    }
+    setRespondingPartnerRequestId(request.id)
+    setPartnerRequestLoadError('')
+    try {
+      const { data, error } = await supabase.from('player_partner_requests')
+        .update({ status: nextStatus, responded_at: new Date().toISOString() })
+        .eq('id', request.id)
+        .eq('recipient_user_id', uid)
+        .eq('status', 'pending')
+        .select('id')
+        .maybeSingle()
+      if (error) throw error
+      if (!data) throw new Error('The request has already been handled. Refresh to see its latest status.')
+      setIncomingPartnerRequests(current => current.filter(item => item.id !== request.id))
+      await fetchNotifications()
+    } catch (error) {
+      console.error('Dashboard partner request response failed:', error)
+      setPartnerRequestLoadError(error?.message || 'Could not update the request.')
+      await fetchNotifications()
+    } finally {
+      setRespondingPartnerRequestId(null)
+    }
+  }
 
   const markNotificationRead = async id => {
     const authUser = await getCurrentAuthUser()
@@ -483,6 +549,22 @@ export default function Dashboard() {
 
   useEffect(() => {
     fetchNotifications()
+  }, [fetchNotifications, user?.id])
+
+  // Realtime can miss changes after sleep, network loss, or browser throttling.
+  // Recheck when returning to the app, and periodically while the tab is active.
+  useEffect(() => {
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'visible') void fetchNotifications()
+    }
+    window.addEventListener('focus', refreshWhenVisible)
+    document.addEventListener('visibilitychange', refreshWhenVisible)
+    const intervalId = window.setInterval(refreshWhenVisible, 30000)
+    return () => {
+      window.removeEventListener('focus', refreshWhenVisible)
+      document.removeEventListener('visibilitychange', refreshWhenVisible)
+      window.clearInterval(intervalId)
+    }
   }, [fetchNotifications])
 
   useEffect(() => {
@@ -511,6 +593,16 @@ export default function Dashboard() {
           () => {
             fetchNotifications()
           }
+        )
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'player_partner_requests',
+            filter: `recipient_user_id=eq.${authUser.id}`,
+          },
+          () => { void fetchNotifications() }
         )
 
       channel = nextChannel
@@ -937,7 +1029,8 @@ export default function Dashboard() {
 
   const clubText = profile?.club || profile?.state || 'No club set'
 
-  const unreadCount = notifications.filter(n => !n.is_read).length
+  // Pending requests are actionable even when their database notification is absent.
+  const unreadCount = notifications.filter(n => !n.is_read).length + incomingPartnerRequests.length
 
   const stats = useMemo(
     () => calculateMatchStats(matches),
@@ -1182,7 +1275,12 @@ export default function Dashboard() {
                   )}
                 </div>
 
-                {notifications.length === 0 ? (
+                {notificationLoadError ? (
+                  <div role="alert" style={{ fontSize: 13, color: '#B91C1C', background: '#FEF2F2', padding: 14, borderRadius: 12 }}>
+                    {notificationLoadError}
+                    <button type="button" onClick={() => void fetchNotifications()} style={{ display: 'block', marginTop: 9, border: 'none', background: 'transparent', color: '#1A5FFF', cursor: 'pointer', fontWeight: 800 }}>Retry</button>
+                  </div>
+                ) : notifications.length === 0 && incomingPartnerRequests.length === 0 && !partnerRequestLoadError ? (
                   <div
                     style={{
                       fontSize: 13,
@@ -1194,7 +1292,44 @@ export default function Dashboard() {
                     No notifications yet.
                   </div>
                 ) : (
-                  notifications.map(n => (
+                  <>
+                    {partnerRequestLoadError && (
+                      <div role="alert" style={{ padding: 10, marginBottom: 10, borderRadius: 9, color: '#B91C1C', background: '#FEF2F2', fontSize: 12 }}>
+                        {partnerRequestLoadError}
+                      </div>
+                    )}
+                    {incomingPartnerRequests.map(request => (
+                      <div key={`incoming-partner-${request.id}`} style={{ padding: 14, marginBottom: 12, borderRadius: 16, border: '1px solid #93B4F5', background: '#EFF6FF' }}>
+                        <div style={{ color: '#0D1B3E', fontWeight: 800, fontSize: 14 }}>New partner request</div>
+                        <div style={{ marginTop: 8, fontSize: 13, fontWeight: 700, color: '#0D1B3E' }}>{request.requester_name || 'A player'}</div>
+                        <div style={{ marginTop: 3, fontSize: 12, color: '#64748B' }}>Sent you a partner request.</div>
+                        {request.message && (
+                          <div style={{ marginTop: 9, padding: 10, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', borderRadius: 10, background: '#FFFFFF', fontSize: 12, color: '#334155' }}>
+                            {request.message}
+                          </div>
+                        )}
+                        <div style={{ fontSize: 11, color: '#8892A4', marginTop: 8 }}>{formatNotificationTime(request.created_at)}</div>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                          <button type="button" className={styles.btnOutline} onClick={() => { setShowNotifications(false); navigate(`/players?player=${encodeURIComponent(request.requester_user_id)}`) }}>View Profile</button>
+                          <button type="button" className={styles.btnOutline} onClick={() => { setShowNotifications(false); navigate('/players?requests=partner') }}>Open Request</button>
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                          <button type="button" className={styles.btnOutline} disabled={Boolean(respondingPartnerRequestId)} onClick={() => void respondToDashboardPartnerRequest(request, 'rejected')} style={{ flex: 1, color: '#DC2626', borderColor: '#FECACA' }}>Decline</button>
+                          <button type="button" className={styles.btnPrimary} disabled={Boolean(respondingPartnerRequestId)} onClick={() => void respondToDashboardPartnerRequest(request, 'accepted')} style={{ flex: 1 }}>{respondingPartnerRequestId === request.id ? 'Saving...' : 'Accept'}</button>
+                        </div>
+                      </div>
+                    ))}
+                    {notifications.filter(n => {
+                      // A pending request already has a full card above. Avoid
+                      // duplicating the same incoming event in this bell.
+                      const source = String(n.source_type || n.type || '').toLowerCase()
+                      if (source !== 'partner_request_received') return true
+                      return !incomingPartnerRequests.some(request =>
+                        String(n.source_id || '') === String(request.id) ||
+                        (String(n.message || '').includes(`${request.requester_name || 'A player'} sent you a partner request.`) &&
+                         Math.abs(new Date(n.created_at).getTime() - new Date(request.created_at).getTime()) < 120000)
+                      )
+                    }).map(n => (
                     <div
                       key={n.id}
                       onClick={async () => {
@@ -1301,7 +1436,8 @@ export default function Dashboard() {
                         {formatNotificationTime(n.created_at)}
                       </div>
                     </div>
-                  ))
+                  ))}
+                  </>
                 )}
               </div>
             )}
