@@ -1107,6 +1107,7 @@ export default function CoachPlayers() {
   const [playerSearch, setPlayerSearch] = useState('')
   const [showSearch, setShowSearch] = useState(true)
   const [showRequests, setShowRequests] = useState(true)
+  const incomingRequestsRef = useRef(null)
   const [showRequestHistory, setShowRequestHistory] = useState(false)
 
   const [loading, setLoading] = useState(true)
@@ -1761,6 +1762,16 @@ export default function CoachPlayers() {
     () => players.filter(player => player.assigned),
     [players]
   )
+
+  useEffect(() => {
+    if (searchParams.get('requests') !== 'incoming' || loading) return
+    setShowRequests(true)
+    setShowRequestHistory(false)
+    setShowSearch(false)
+    window.requestAnimationFrame(() => {
+      incomingRequestsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
+  }, [searchParams, loading])
 
   const pendingPlayers = useMemo(
     () =>
@@ -2972,7 +2983,7 @@ export default function CoachPlayers() {
       ) : (
         <>
           {showRequests && pendingPlayers.length > 0 && (
-            <div className={styles.card} style={{ marginBottom: 14 }}>
+            <div ref={incomingRequestsRef} className={styles.card} style={{ marginBottom: 14, scrollMarginTop: 24 }}>
               <div className={styles.cardTitle} style={{ marginBottom: 12 }}>
                 Player requests ({pendingPlayers.length})
               </div>
@@ -2993,6 +3004,7 @@ export default function CoachPlayers() {
                       gap: 10,
                       padding: 12,
                       background: '#F7F9FF',
+                      border: String(searchParams.get('requestPlayer') || '') === String(player.id) ? '2px solid #1A5FFF' : '2px solid transparent',
                       borderRadius: 10,
                     }}
                   >
@@ -3018,6 +3030,11 @@ export default function CoachPlayers() {
                       >
                         {player.category} • {player.state || 'No state'}
                       </div>
+                      {player.relationshipMessage && (
+                        <div style={{ marginTop: 8, padding: 10, background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: 8, color: '#0D1B3E', fontSize: 12, lineHeight: 1.5, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                          <strong>Message:</strong> {player.relationshipMessage}
+                        </div>
+                      )}
                     </div>
 
                     <button
@@ -3056,6 +3073,7 @@ export default function CoachPlayers() {
 
           {showRequests && pendingPlayers.length === 0 && (
             <div
+              ref={incomingRequestsRef}
               className={styles.card}
               style={{
                 marginBottom: 14,
