@@ -1,3 +1,4 @@
+
 const SCHEDULE_META_PREFIX = '__SHUTTLETRACK_TRAINING__:'
 
 const clampScore = (value, min = 0, max = 100) =>
@@ -49,6 +50,7 @@ const calculateTimeMinutes = (start, end) => {
     .slice(0, 5)
     .split(':')
     .map(Number)
+
   const [endHour, endMinute] = String(end)
     .slice(0, 5)
     .split(':')
@@ -100,12 +102,14 @@ const getTrainingMinutes = item => {
   if (savedMinutes > 0) return savedMinutes
 
   const scheduleMeta = decodeScheduleMeta(item?.notes)
+
   const startTime =
     item?.startTime ||
     item?.start_time ||
     item?.time ||
     item?.event_time ||
     ''
+
   const endTime =
     item?.endTime ||
     item?.end_time ||
@@ -218,49 +222,61 @@ export function calculateFitnessSummary({
     return clampScore(matchingTest.score)
   }
 
-  // Recovery uses equal weighting:
-  // 33.3% sleep + 33.3% tiredness + 33.3% muscle ache.
-  // Active injuries are kept separate for recovery suggestions and safety.
+  /*
+   * Recovery Score (custom ShuttleTrack estimate)
+   *
+   * Sleep:          30%
+   * Tiredness:      50%
+   * Muscle soreness: 20%
+   *
+   * Higher tiredness and muscle soreness reduce recovery.
+   * Sleep is capped at 8 hours for scoring.
+   *
+   * Resting heart rate is optional and does not affect this score.
+   * Active injuries remain separate for recovery suggestions.
+   *
+   * These weights are application-defined, not clinically validated.
+   */
   const recoveryBase = latestRecovery
     ? Math.round(
-        (
-          clampScore(
+        clampScore(
+          (
+            Math.min(
+              8,
+              getRecoveryValue(
+                latestRecovery,
+                'sleep',
+                'sleep_hours'
+              )
+            ) / 8
+          ) * 100
+        ) * 0.30 +
+
+        clampScore(
+          (
             (
-              Math.min(
-                8,
-                getRecoveryValue(
-                  latestRecovery,
-                  'sleep',
-                  'sleep_hours'
-                )
-              ) / 8
-            ) * 100
-          ) +
-          clampScore(
+              10 -
+              getRecoveryValue(
+                latestRecovery,
+                'tiredness',
+                'fatigue_level'
+              )
+            ) / 10
+          ) * 100
+        ) * 0.50 +
+
+        clampScore(
+          (
             (
-              (
-                10 -
-                getRecoveryValue(
-                  latestRecovery,
-                  'tiredness',
-                  'fatigue_level'
-                )
-              ) / 10
-            ) * 100
-          ) +
-          clampScore(
-            (
-              (
-                10 -
-                getRecoveryValue(
-                  latestRecovery,
-                  'muscleAche',
-                  'soreness_level'
-                )
-              ) / 10
-            ) * 100
-          )
-        ) / 3
+              10 -
+              getRecoveryValue(
+                latestRecovery,
+                'muscleAche',
+                'soreness_level'
+              )
+            ) / 10
+          ) * 100
+        ) * 0.20
       )
     : 0
 

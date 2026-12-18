@@ -30,8 +30,10 @@ import CoachDashboard from './components/Coach/CoachDashboard'
 import CoachPlayers from './components/Coach/CoachPlayers'
 import CoachSessions from './components/Coach/CoachSessions'
 import CoachProgress from './components/Coach/CoachProgress'
+import CoachFees from './components/Coach/CoachFees'
 import CoachProfile from './components/Coach/CoachProfile'
 import CoachSettings from './components/Coach/CoachSettings'
+import Messages from './components/Messages/Messages'
 import CoachClubs from './components/Coach/CoachClubs'
 function LoadingScreen() {
   return (
@@ -503,6 +505,9 @@ function App() {
               </PlayerRoute>
             }
           />
+          {/* Private Messages — shared Player / Coach page */}
+          <Route path="/messages" element={<Messages />} />
+          <Route path="/coach/messages" element={<Messages />} />
           {/* Coach routes */}
           <Route
             path="/coach"
@@ -533,6 +538,14 @@ function App() {
             element={
               <CoachRoute>
                 <CoachProgress />
+              </CoachRoute>
+            }
+          />
+          <Route
+            path="/coach/fees"
+            element={
+              <CoachRoute>
+                <CoachFees />
               </CoachRoute>
             }
           />
