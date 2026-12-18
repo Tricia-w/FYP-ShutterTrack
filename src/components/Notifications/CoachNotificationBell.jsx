@@ -8,6 +8,7 @@ const MODE_TITLES = {
   sessions: "Session notifications",
   progress: "Progress notifications",
   clubs: "Club notifications",
+  fees: "Payment notifications",
 };
 
 function normalise(value) {
@@ -35,20 +36,40 @@ function notificationCategory(notification) {
   const coachRoute = path.match(/^\/coach(?:\/([^/]+))?(?:\/|$)/);
   const routeCategory = coachRoute?.[1];
   if (["players", "sessions", "progress", "clubs"].includes(routeCategory)) return routeCategory;
+  if (routeCategory === "fees") return "fees"; // Coaching payments have their own category
 
   // Some legacy notifications have no destination; use semantic source types,
   // then specific title phrases, never generic words in the message body.
   const playerOnly = /^(?:training_reminder|coach_scheduled_training|coach_cancelled_training|coach_session_created|coach_session_cancelled|coach_session_updated|coach_progress_updated|coach_fitness_updated|coach_performance_updated|removed_from_coach|partner_request.*)$/;
   if (!coachRoute && playerOnly.test(source)) return null;
-  const coachEvidence = Boolean(coachRoute) || /^(?:coach_|player_request|player_removed|admin|verification)/.test(source);
+  const coachEvidence = Boolean(coachRoute) || /^(?:coach_|coaching_payment_|player_request|player_removed|admin|verification)/.test(source);
   if (!coachEvidence) return null;
 
+  // Handle payment alerts without a destination too (legacy notifications).
+  if (/^coaching_payment_(?:submitted|resubmitted|confirmed|correction)$/.test(source) || /^coach_service_(?:charge|submitted|resubmitted|confirmed|correction)$/.test(source)) return "fees";
   if (/action_plan|progress|assessment|feedback|recommendation/.test(source) || /^(?:action plan|(?:coach |player )?(?:performance|fitness) action plan|(?:coach |player )?(?:progress|assessment|feedback))\b/.test(title)) return "progress";
   if (/(?:^|_)(?:session|training|attendance|schedule)(?:_|$)/.test(source) || /^(?:session|training|coach training|coach session|attendance|new training|upcoming training)\b/.test(title)) return "sessions";
   if (/^(?:coach_request|player_request|coach_relationship|coaching_request|player_removed|request_(?:accepted|declined|rejected|cancelled))/.test(source) || /^(?:(?:new )?(?:player|coach|coaching) request|player removed)\b/.test(title)) return "players";
   if (/(?:^|_)(?:performance|fitness|injury|recovery)(?:_|$)/.test(source)) return "progress";
   // Verification, administrative and unclassified coach events stay on Dashboard.
   return "other";
+}
+
+function notificationProfileId(notification, parameter) {
+  const raw = String(notification?.action_url || "").trim();
+  if (!raw) return "";
+  try {
+    const url = new URL(raw, "https://shuttletrack.local");
+    return String(url.searchParams.get(parameter) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function isIncomingPlayerRequest(notification) {
+  const source = normalise(notification?.source_type || notification?.type)
+    .replace(/[\s-]+/g, "_");
+  return source === "player_request_received" || source === "coach_player_request_received";
 }
 
 function matchesMode(notification, mode) {
@@ -142,12 +163,12 @@ export default function CoachNotificationBell({
   title,
   limit = 50,
   onNotificationOpened,
-  usePortal = false,
+  usePortal = true,
 }) {
   const navigate = useNavigate();
   const wrapRef = useRef(null);
   const popupRef = useRef(null);
-  const [popupPosition, setPopupPosition] = useState({ top: 0, left: 14, width: 430, maxHeight: 560 });
+  const [popupPosition, setPopupPosition] = useState({ top: 64, left: 14, width: 390, maxHeight: 440 });
   const notificationSoundRef = useRef(null);
   const soundEnabledRef = useRef(true);
   const [open, setOpen] = useState(false);
@@ -394,7 +415,32 @@ export default function CoachNotificationBell({
         matched.push(...rows.filter(item => matchesMode(item, mode)));
         if (rows.length < pageSize) break;
       }
-      setNotifications(matched.slice(0, limit));
+      const page = matched.slice(0, limit);
+      // Resolve the requester from the relationship row; do not guess from a title.
+      if (page.some(isIncomingPlayerRequest)) {
+        const { data: relationships, error: relationshipError } = await supabase
+          .from("coach_player_relationships")
+          .select("id, player_user_id, message")
+          .eq("coach_user_id", user.id);
+        if (relationshipError) {
+          console.warn("Unable to resolve coaching request profiles:", relationshipError);
+        }
+        const byId = new Map((relationships || []).map(row => [String(row.id), row]));
+        const byPlayerId = new Map((relationships || []).map(row => [String(row.player_user_id), row]));
+        setNotifications(page.map(notification => {
+          if (!isIncomingPlayerRequest(notification)) return notification;
+          const linkedId = notificationProfileId(notification, "player");
+          const request = byId.get(String(notification.source_id || "")) || byPlayerId.get(String(notification.source_id || "")) || byPlayerId.get(linkedId);
+          const targetId = String(request?.player_user_id || linkedId || "").trim();
+          return {
+            ...notification,
+            __requestPlayerId: targetId,
+            __requestComment: String(request?.message || "").trim(),
+          };
+        }));
+      } else {
+        setNotifications(page);
+      }
     } catch (error) {
       console.error("Coach notification load error:", error);
       setNotifications([]);
@@ -452,12 +498,13 @@ export default function CoachNotificationBell({
     if (!wrapRef.current || !usePortal) return;
     const rect = wrapRef.current.getBoundingClientRect();
     const sideGap = 14;
-    const width = Math.min(430, Math.max(280, window.innerWidth - 28));
+    const width = Math.min(390, Math.max(260, window.innerWidth - 28));
     const left = Math.max(sideGap, Math.min(rect.right - width, window.innerWidth - width - sideGap));
     const below = window.innerHeight - rect.bottom - 12;
     const above = rect.top - 12;
     const openAbove = below < 220 && above > below;
-    const maxHeight = Math.max(150, Math.min(560, openAbove ? above - 6 : below - 6));
+    const availableHeight = Math.max(120, openAbove ? above - 6 : below - 6);
+    const maxHeight = Math.min(440, availableHeight);
     const top = openAbove ? Math.max(sideGap, rect.top - maxHeight - 6) : rect.bottom + 6;
     setPopupPosition({ top, left, width, maxHeight });
   }, [usePortal]);
@@ -516,6 +563,9 @@ export default function CoachNotificationBell({
     );
     const suffix = suffixMatch?.groups?.suffix || "";
     navigate(`/coach/clubs${suffix}`);
+    } else if (isIncomingPlayerRequest(notification)) {
+      const playerId = String(notification.__requestPlayerId || notificationProfileId(notification, "player") || "").trim();
+      navigate(`/coach/players?requests=incoming${playerId ? `&requestPlayer=${encodeURIComponent(playerId)}` : ""}`);
     } else if (actionUrl) {
     navigate(actionUrl);
     }
@@ -575,8 +625,10 @@ export default function CoachNotificationBell({
         position: usePortal ? "fixed" : "absolute",
         top: usePortal ? popupPosition.top : 54,
         ...(usePortal ? { left: popupPosition.left } : { right: 0 }),
-        width: usePortal ? popupPosition.width : "min(430px, calc(100vw - 28px))",
-        maxHeight: usePortal ? popupPosition.maxHeight : 560,
+        width: usePortal ? popupPosition.width : "min(390px, calc(100vw - 28px))",
+        maxHeight: usePortal ? popupPosition.maxHeight : "min(440px, calc(100dvh - 28px))",
+        display: "flex",
+        flexDirection: "column",
         zIndex: usePortal ? 10000 : undefined,
         overflow: "hidden",
         background: "var(--card, #FFFFFF)",
@@ -588,18 +640,19 @@ export default function CoachNotificationBell({
         >
           <div
         style={{
-              padding: "16px",
+              padding: "12px 14px",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
-              gap: 12,
+              gap: 8,
+              flexWrap: "wrap",
               borderBottom: "1px solid var(--line, #EEF1F8)",
         }}
           >
         <div
               style={{
-                fontSize: 20,
-                fontWeight: 900,
+                fontSize: 16,
+                fontWeight: 800,
                 color: "var(--text, #0D1B3E)",
               }}
         >
@@ -609,7 +662,7 @@ export default function CoachNotificationBell({
               style={{
                 display: "flex",
                 alignItems: "center",
-                gap: 10,
+                gap: 8,
                 flexShrink: 0,
               }}
         >
@@ -653,9 +706,11 @@ export default function CoachNotificationBell({
           </div>
           <div
         style={{
-              maxHeight: usePortal ? Math.max(90, popupPosition.maxHeight - 75) : 490,
+              minHeight: 0,
+              flex: 1,
               overflowY: "auto",
-              padding: 12,
+              overscrollBehavior: "contain",
+              padding: 10,
         }}
           >
         {loading ? (
@@ -702,9 +757,9 @@ export default function CoachNotificationBell({
                     }}
                     style={{
                       position: "relative",
-                      padding: "14px 44px 14px 14px",
-                      borderRadius: 16,
-                      marginBottom: 12,
+                      padding: "11px 42px 11px 12px",
+                      borderRadius: 12,
+                      marginBottom: 8,
                       background: tone.background,
                       border: `1px solid ${tone.border}`,
                       cursor: "pointer",
@@ -756,8 +811,8 @@ export default function CoachNotificationBell({
                       </span>
                       <div
                 style={{
-                          fontSize: 15,
-                          fontWeight: 900,
+                          fontSize: 13,
+                          fontWeight: 800,
                           color: "var(--text, #0D1B3E)",
                 }}
                       >
@@ -777,17 +832,30 @@ export default function CoachNotificationBell({
                     </div>
                     <div
                       style={{
-                marginTop: 7,
-                fontSize: 13,
+                marginTop: 5,
+                fontSize: 12,
                 lineHeight: 1.6,
                 color: "var(--text-muted, #6F7D96)",
                       }}
                     >
                       {notification.message || ""}
                     </div>
+                    {isIncomingPlayerRequest(notification) && Boolean(notification.__requestComment) && (
+                      <div style={{ marginTop: 9, padding: "10px 12px", borderRadius: 10, background: "var(--card, #FFFFFF)", border: "1px solid var(--line, #DDE3EF)", color: "var(--text, #0D1B3E)", fontSize: 12, lineHeight: 1.55, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                        <strong>Player's message:</strong> {notification.__requestComment}
+                      </div>
+                    )}
+                    {isIncomingPlayerRequest(notification) && Boolean(notification.__requestPlayerId) && (
+                      <button type="button" onClick={event => {
+                        event.stopPropagation();
+                        openNotification({ ...notification, action_url: `/coach/players?player=${encodeURIComponent(notification.__requestPlayerId)}` });
+                      }} style={{ marginTop: 10, padding: "8px 12px", border: "1px solid #BFDBFE", borderRadius: 9, background: "#EFF6FF", color: "#1A5FFF", fontSize: 12, fontWeight: 800, cursor: "pointer" }}>
+                        View Player Profile
+                      </button>
+                    )}
                     <div
                       style={{
-                marginTop: 9,
+                marginTop: 6,
                 fontSize: 11,
                 color: "var(--text-muted, #8892A4)",
                       }}

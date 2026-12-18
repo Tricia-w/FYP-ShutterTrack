@@ -201,6 +201,21 @@ function getRoute(item) {
   return "";
 }
 
+function isIncomingCoachRequest(item) {
+  return normalise(item?.source_type || item?.type) === "coach request received";
+}
+
+function notificationProfileId(item, parameter) {
+  const raw = String(item?.action_url || "").trim();
+  if (!raw) return "";
+  try {
+    const url = new URL(raw, "https://shuttletrack.local");
+    return String(url.searchParams.get(parameter) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
 function getTone(item) {
   const title = normalise(item?.title);
   const type = normalise(item?.type);
@@ -293,6 +308,7 @@ export default function NotificationBell({
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState([]);
   const [partnerRequests, setPartnerRequests] = useState([]);
+  const [chatAlerts, setChatAlerts] = useState([]);
   const [loading, setLoading] = useState(false);
   const [popupPosition, setPopupPosition] = useState({
     top: 0,
@@ -373,6 +389,61 @@ export default function NotificationBell({
     setResolvedUserId(user.id);
     return user.id;
   }, [resolvedUserId, supabase]);
+  // Only Messages and the unfiltered overall Dashboard bell show chat alerts.
+  // Page-specific bells (Expenses, Players, Fitness, etc.) must not inherit them.
+  const showChatAlerts =
+    !localOnly &&
+    (mode === "chat" ||
+      mode === "dashboard" ||
+      (mode === "default" &&
+        !includeLocalItems &&
+        !Array.isArray(localItems) &&
+        (!Array.isArray(sourceTypes) || sourceTypes.length === 0)));
+
+  // Unread direct messages are derived from the existing chat tables, not
+  // inserted again into notifications (which would create duplicates).
+  const loadChatAlerts = useCallback(async () => {
+    if (!showChatAlerts) { setChatAlerts([]); return; }
+    const uid = await resolveUserId();
+    if (!uid) return;
+    try {
+      const { data: countRows, error: countError } = await supabase.rpc("st_dm_unread_counts");
+      if (countError) throw countError;
+      const unreadByConversation = new Map((countRows || [])
+        .filter(row => Number(row.unread_count || 0) > 0)
+        .map(row => [String(row.conversation_id), Number(row.unread_count)]));
+      if (!unreadByConversation.size) { setChatAlerts([]); return; }
+      const { data: conversationRows, error: conversationError } = await supabase
+        .from("st_direct_conversations")
+        .select("id,user_low,user_high,last_message_at")
+        .or(`user_low.eq.${uid},user_high.eq.${uid}`)
+        .order("last_message_at", { ascending: false })
+        .limit(100);
+      if (conversationError) throw conversationError;
+      const relevant = (conversationRows || []).filter(row => unreadByConversation.has(String(row.id)));
+      const otherIds = [...new Set(relevant.map(row => row.user_low === uid ? row.user_high : row.user_low).filter(Boolean))];
+      const [playerResult, coachResult] = await Promise.all([
+        otherIds.length ? supabase.from("player_profiles").select("user_id,display_name").in("user_id", otherIds) : Promise.resolve({data:[]}),
+        otherIds.length ? supabase.from("coach_profiles").select("user_id,display_name").in("user_id", otherIds) : Promise.resolve({data:[]}),
+      ]);
+      const names = new Map();
+      [...(coachResult.data || []), ...(playerResult.data || [])].forEach(row => {
+        if (row.display_name) names.set(String(row.user_id), row.display_name);
+      });
+      setChatAlerts(relevant.map(row => {
+        const otherId = row.user_low === uid ? row.user_high : row.user_low;
+        return { id: row.id, senderName: names.get(String(otherId)) || "ShuttleTrack user", count: unreadByConversation.get(String(row.id)) || 0, lastAt: row.last_message_at };
+      }));
+    } catch (error) {
+      console.warn("Unable to load unread chat alerts:", error);
+    }
+  }, [showChatAlerts, resolveUserId, supabase]);
+  useEffect(() => {
+    if (!showChatAlerts) return undefined;
+    loadChatAlerts();
+    const timer = window.setInterval(loadChatAlerts, 15000);
+    return () => window.clearInterval(timer);
+  }, [showChatAlerts, loadChatAlerts]);
   useEffect(() => {
     if (localOnly) return undefined;
     let active = true;
@@ -575,7 +646,9 @@ export default function NotificationBell({
       [supabase]
     );
   const loadNotifications = useCallback(async () => {
-    if (localOnly) {
+    if (localOnly || mode === "chat") {
+      setItems([]);
+      setPartnerRequests([]);
       setLoading(false);
       return;
     }
@@ -584,17 +657,39 @@ export default function NotificationBell({
     setLoading(true);
     try {
       await ensureActionPlanReminders(uid);
-      let query = supabase
-        .from("notifications")
-        .select("*")
-        .eq("user_id", uid)
-        .order("created_at", { ascending: false })
-        .limit(limit);
-      // In Expenses, filter at the database before LIMIT, otherwise older
-      // group events disappear behind unrelated dashboard notifications.
-      if (includeLocalItems && Array.isArray(sourceTypes) && sourceTypes.length > 0) {
-        query = query.in("source_type", sourceTypes);
-      }
+      // For the Players bell, filter BEFORE applying the display limit.
+      // Otherwise older request updates can be hidden behind recent unrelated
+      // dashboard notifications. Read only; never delete or reset history.
+      const notificationQuery = (async () => {
+        if (mode === "players") {
+          const matches = [];
+          const pageSize = 100;
+          for (let offset = 0; matches.length < limit; offset += pageSize) {
+            const { data, error } = await supabase
+              .from("notifications")
+              .select("*")
+              .eq("user_id", uid)
+              .order("created_at", { ascending: false })
+              .range(offset, offset + pageSize - 1);
+            if (error) return { data: null, error };
+            const rows = data || [];
+            matches.push(...rows.filter(isPlayerDirectoryNotification));
+            if (rows.length < pageSize) break;
+          }
+          return { data: matches.slice(0, limit), error: null };
+        }
+        let query = supabase
+          .from("notifications")
+          .select("*")
+          .eq("user_id", uid)
+          .order("created_at", { ascending: false })
+          .limit(limit);
+        // Preserve existing Expenses/category filtering as-is.
+        if (includeLocalItems && Array.isArray(sourceTypes) && sourceTypes.length > 0) {
+          query = query.in("source_type", sourceTypes);
+        }
+        return await query;
+      })();
       const requestsQuery = includePartnerRequests
         ? supabase
             .from("player_partner_requests")
@@ -603,10 +698,21 @@ export default function NotificationBell({
             .eq("status", "pending")
             .order("created_at", { ascending: false })
         : Promise.resolve({ data: [], error: null });
-      const [notificationResult, requestResult] = await Promise.all([
-        query,
+      const [notificationResult, requestResult, coachRequestResult] = await Promise.all([
+        notificationQuery,
         requestsQuery,
+        mode === "players" && !localOnly
+          ? supabase.from("coach_player_relationships")
+              .select("id, coach_user_id, message")
+              .eq("player_user_id", uid)
+          : Promise.resolve({ data: [], error: null }),
       ]);
+      if (coachRequestResult.error) {
+        console.warn("Unable to resolve coach request profiles:", coachRequestResult.error);
+      }
+      const coachRelationships = coachRequestResult.data || [];
+      const coachRequestsById = new Map(coachRelationships.map(row => [String(row.id), row]));
+      const coachRequestsByCoachId = new Map(coachRelationships.map(row => [String(row.coach_user_id), row]));
       if (notificationResult.error) {
         console.error("Notification load error:", notificationResult.error);
       } else {
@@ -626,7 +732,16 @@ export default function NotificationBell({
                   );
                 })
               : rows;
-        setItems(filteredRows);
+        setItems(filteredRows.map(item => {
+          if (!isIncomingCoachRequest(item)) return item;
+          const linkedId = notificationProfileId(item, "coach");
+          const request = coachRequestsById.get(String(item.source_id || "")) || coachRequestsByCoachId.get(String(item.source_id || "")) || coachRequestsByCoachId.get(linkedId);
+          return {
+            ...item,
+            __requestCoachId: String(request?.coach_user_id || linkedId || "").trim(),
+            __requestComment: String(request?.message || "").trim(),
+          };
+        }));
       }
       if (requestResult.error) {
         console.error("Partner request load error:", requestResult.error);
@@ -672,6 +787,13 @@ export default function NotificationBell({
     const subscribe = async () => {
       const uid = await resolveUserId();
       if (!uid || cancelled) return;
+      if (mode === "chat") {
+        const nextChannel = supabase.channel(`chat-only-alerts-${uid}-${Date.now()}`)
+          .on("postgres_changes", { event: "INSERT", schema: "public", table: "st_direct_messages" }, () => loadChatAlerts());
+        channel = nextChannel;
+        nextChannel.subscribe();
+        return;
+      }
       const nextChannel = supabase
         .channel(
           `shared-notifications-${uid}-${Date.now()}-${Math.random()
@@ -713,6 +835,11 @@ export default function NotificationBell({
             loadNotifications();
           },
         );
+      if (showChatAlerts) {
+        nextChannel.on("postgres_changes", { event: "INSERT", schema: "public", table: "st_direct_messages" }, () => {
+          loadChatAlerts();
+        });
+      }
       if (includePartnerRequests) {
         nextChannel.on(
           "postgres_changes",
@@ -742,6 +869,8 @@ export default function NotificationBell({
   }, [
     includePartnerRequests,
     loadNotifications,
+    loadChatAlerts,
+    showChatAlerts,
     localOnly,
     mode,
     onPartnerChanged,
@@ -843,14 +972,15 @@ export default function NotificationBell({
   }, []);
   // Support both kinds in the Expenses bell without affecting other bells.
   const localDisplayItems = Array.isArray(localItems) ? localItems : [];
-  const displayedItems = localOnly
+  const displayedItems = mode === "chat" ? [] : localOnly
     ? localDisplayItems
     : includeLocalItems
       ? [...localDisplayItems.map(item => ({ ...item, __expenseLocal: true })), ...items]
       : Array.isArray(localItems) ? localItems : items;
   const unread =
     displayedItems.filter(item => !item.is_read).length +
-    partnerRequests.length;
+    (mode === "chat" ? 0 : partnerRequests.length) +
+    (showChatAlerts ? chatAlerts.reduce((total, item) => total + item.count, 0) : 0);
   const markAllRead = async event => {
     event.stopPropagation();
     if (localOnly) {
@@ -935,6 +1065,18 @@ export default function NotificationBell({
         .eq("user_id", uid);
     }
     setOpen(false);
+    const source = normalise(item?.source_type || item?.type);
+    if (source === "partner request received") {
+      const requestId = String(item?.source_id || "").trim();
+      const requesterId = String(item?.__requestPlayerId || "").trim();
+      navigate(`/players?requests=partner${requestId ? `&request=${encodeURIComponent(requestId)}` : ""}${requesterId ? `&requester=${encodeURIComponent(requesterId)}` : ""}`);
+      return;
+    }
+    if (isIncomingCoachRequest(item)) {
+      const coachId = String(item.__requestCoachId || "").trim();
+      navigate(`/players?tab=coach${coachId ? `&coach=${encodeURIComponent(coachId)}` : ""}`);
+      return;
+    }
     const route = getRoute(item);
     if (route) navigate(route);
   };
@@ -1004,6 +1146,7 @@ export default function NotificationBell({
             return nextOpen;
           });
           loadNotifications();
+          if (showChatAlerts) loadChatAlerts();
         }}
         title="Notifications"
         aria-label="Notifications"
@@ -1094,7 +1237,7 @@ export default function NotificationBell({
             >
               {title}
             </div>
-            {displayedItems.length > 0 && (
+            {mode !== "chat" && displayedItems.length > 0 && (
               <div
                 style={{
                   display: "flex",
@@ -1146,7 +1289,7 @@ export default function NotificationBell({
             >
               Loading notifications...
             </div>
-          ) : displayedItems.length === 0 && partnerRequests.length === 0 ? (
+          ) : displayedItems.length === 0 && (mode === "chat" || partnerRequests.length === 0) && (!showChatAlerts || chatAlerts.length === 0) ? (
             <div
               style={{
                 padding: 24,
@@ -1159,7 +1302,17 @@ export default function NotificationBell({
             </div>
           ) : (
             <>
-              {partnerRequests.map(request => (
+              {showChatAlerts && chatAlerts.map(chat => (
+                <button type="button" key={`chat-${chat.id}`} onClick={() => {
+                  setOpen(false);
+                  navigate(`/messages?conversation=${encodeURIComponent(chat.id)}`);
+                }} style={{ display: "flex", alignItems: "center", gap: 10, width: "100%", textAlign: "left", padding: 13, marginBottom: 10, background: "color-mix(in srgb, #1A5FFF 10%, var(--card,#fff))", color: C.text, border: `1px solid ${C.line}`, borderRadius: 12, cursor: "pointer" }}>
+                  <span style={{fontSize:20}} aria-hidden="true">💬</span>
+                  <span style={{flex:1,minWidth:0}}><strong style={{display:"block",fontSize:14}}>{chat.senderName}</strong><span style={{fontSize:12,color:C.muted}}>Sent you a message · {formatTime(chat.lastAt)}</span></span>
+                  <span style={{background:"#DC2626",color:"white",fontSize:11,fontWeight:800,padding:"3px 7px",borderRadius:999}}>{chat.count > 99 ? "99+" : chat.count}</span>
+                </button>
+              ))}
+              {mode !== "chat" && partnerRequests.map(request => (
                 <div
                   key={`partner-${request.id}`}
                   style={{
@@ -1204,6 +1357,18 @@ export default function NotificationBell({
                       </button>
                     )}
                   </div>
+                  {Boolean(request.message) && (
+                    <div style={{ marginTop: 10, padding: "10px 12px", borderRadius: 10, background: C.card, border: `1px solid ${C.line}`, fontSize: 12, lineHeight: 1.55, color: C.text, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                      <strong>Message:</strong> {request.message}
+                    </div>
+                  )}
+                  <button type="button" onClick={event => {
+                    event.stopPropagation();
+                    setOpen(false);
+                    navigate(`/players?requests=partner&request=${encodeURIComponent(request.id)}`);
+                  }} style={{ width: "100%", marginTop: 10, marginBottom: 4, padding: "9px 12px", borderRadius: 10, border: "1px solid #BFDBFE", background: "#EFF6FF", color: "#1A5FFF", fontSize: 12, fontWeight: 800, cursor: "pointer" }}>
+                    Open request on Players page
+                  </button>
                   <div
                     style={{
                       display: "flex",
@@ -1355,6 +1520,19 @@ export default function NotificationBell({
                     >
                       {item.message || ""}
                     </div>
+                    {isIncomingCoachRequest(item) && Boolean(item.__requestComment) && (
+                      <div style={{ marginTop: 9, padding: "10px 12px", borderRadius: 10, background: C.card, border: `1px solid ${C.line}`, color: C.text, fontSize: 12, lineHeight: 1.55, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                        <strong>Coach's message:</strong> {item.__requestComment}
+                      </div>
+                    )}
+                    {isIncomingCoachRequest(item) && Boolean(item.__requestCoachId) && (
+                      <button type="button" onClick={event => {
+                        event.stopPropagation();
+                        openNotification({ ...item, action_url: `/players?tab=coach&coach=${encodeURIComponent(item.__requestCoachId)}` });
+                      }} style={{ marginTop: 10, padding: "8px 12px", border: "1px solid #BFDBFE", borderRadius: 9, background: "#EFF6FF", color: "#1A5FFF", fontSize: 12, fontWeight: 800, cursor: "pointer" }}>
+                        View Coach Profile
+                      </button>
+                    )}
                     <div
                       style={{
                         marginTop: 9,
